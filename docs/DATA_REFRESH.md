@@ -1,81 +1,198 @@
-# Automated TEC Data Refresh
+# Armadollar TEC data refresh
 
-The Texas Ethics Commission publishes a full campaign-finance CSV export
-(`TEC_CF_CSV.zip`, ~1 GB, refreshed most mornings). This repo's pipeline
-turns that into the four parquet files the site queries, then publishes
-them plus a `manifest.json` to the CDN bucket.
+The refresh pipeline downloads the Texas Ethics Commission electronic campaign-finance export, builds schema-v2 Parquet files with DuckDB, validates them, copies them to `data/`, and uploads them to R2. It publishes `manifest.json` last so a reader never receives a manifest for files that have not landed.
 
-## Pipeline
-
-```
-scripts/refresh/tec_refresh.py
-  1. HEAD the TEC zip; skip the run if unchanged since last success
-  2. Download + extract
-  3. Rebuild parquet files (scripts/build_parquet.sql via DuckDB)
-  4. Sort contributions/expenditures by (filer_id, date) in a separate
-     low-memory pass (TEC_DUCKDB_SORT_MEMORY, default 600MB) so profile
-     queries in the browser skip unrelated row groups
-  5. Validate: no table shrinks >2%, data_through never regresses
-  6. Copy into data/ and upload to R2 (rclone)
-  7. Publish manifest.json LAST (readers never see a manifest that
-     references parquet files that haven't landed)
-```
-
-Run it manually:
-
-```bash
+```text
 python3 scripts/refresh/tec_refresh.py --base-dir . --work-dir tmp/tec_refresh --skip-upload
 ```
 
-Dependencies: `python3` (stdlib only), `curl`, `duckdb` CLI, `rclone`
-(upload only). R2 credentials come from env vars or a `.env` file — see
-`scripts/refresh/.env.example`. Validation failures exit non-zero;
-`--force` overrides both the skip-if-unchanged check and validation.
+Dependencies are Python 3 (stdlib only), `curl`, the DuckDB CLI, and `rclone` for upload. The pipeline uses a 6 GB DuckDB memory limit by default, `preserve_insertion_order=false`, and a spill directory under the work directory. Override memory and thread counts with `TEC_DUCKDB_MEMORY` and `TEC_DUCKDB_THREADS`.
 
-### Self-healing
+## Inclusion and validation rules
 
-The pipeline is meant to run without anyone touching it:
+- Regular contribution and expenditure rows are retained when their own report has `infoOnlyFlag` other than `Y`. This is the amendment rule: superseded rows are excluded, and no filer-period-form deduplication is attempted.
+- Every transaction retains `report_id`, which is the TEC `reportInfoIdent`. The validation pass requires every transaction report ID to exist in the active `reports.parquet` set.
+- Zero-amount rows remain excluded, as in the prior pipeline. Negative amounts remain when TEC reports them.
+- Contributions are split at `20200101`: the core file is 2020+, and `pre2020_contributions.parquet` contains valid nonzero rows before 2020-01-01.
+- Contributions, pre-2020 contributions, expenditures, and loans are sorted by `(filer_id, date)`. Expenditure addresses are sorted by `expenditure_id`. Parquet uses ZSTD and row groups of approximately 122,880 rows.
+- Filer registrations are reduced to one row per `filerIdent` by latest parseable `filerEffStartDt`, then latest source row order. This is deterministic and intentionally does not prefer an open-ended registration over a later stopped registration.
+- The TEC contribution layout has no contributor street-address line fields. The build publishes contributor city/state/country/postal fields and ZIP5, but no invented or empty street-address columns.
+- `in_kind` is derived from the TEC `schedFormTypeCd`: it is true for `A2`, `AS2`, `C2`, and `C4`, the in-kind schedule codes identified in the audit, and false otherwise. `schedule` retains the original schedule code.
+- `is_candidate_loan` is true only when the documented `filerTypeCd` is `COH` or `CTA`, the lender has individual first and last names, and both normalized lender name parts occur in the normalized filer name. It is a conservative derivation of a candidate/officeholder lending to their own filer; the source has no standalone lender-is-candidate flag.
+- `candidate_links.parquet` uses active regular-report links from `cand.csv`. The 19,634 active-looking links tied only to `cover_t.csv` special pre-election reports are excluded because those reports are outside the regular active report set. `link_id` is the deterministic `expendInfoId:expendPersentId` pair; TEC does not provide a separate link ID.
 
-- A failed run doesn't update `state.json`, so the next scheduled run
-  retries even if TEC hasn't republished.
-- A lock left behind by a killed run (reboot, OOM) is cleared after 3 hours.
-- A shrink that fails validation is accepted automatically once the same
-  shrink shows up in 3 distinct TEC dumps, so a real TEC restatement doesn't
-  block refreshes forever. `--force` still overrides immediately.
+Special-session and special pre-election files remain excluded from the main transaction tables because TEC says their activity is re-reported in later regular reports. The audit measured 482,090 rows in `cont_ss.csv` plus `cont_t.csv`, 16,433 in `expn_t.csv`, 17,518 cover rows in `cover_ss.csv` plus `cover_t.csv`, and 385 pledge rows in `pldg_ss.csv` plus `pldg_t.csv`. The current build also excludes the 19,634 `cand.csv` links whose only cover is special pre-election.
 
-## manifest.json
+Credits and travel are not yet published. The audit counted 98,601 credit rows and 17,310 travel rows. Pledges, purpose, SPAC, final-report, notice, debt, and asset files are also not yet published.
 
-Published next to the parquet files. The frontend fetches it with
-`cache: 'no-store'` on every load.
+## Schema v2 tables
 
-```jsonc
-{
-  "schema": 1,
-  "version": "eb73a6a96460",      // short hash over all file sha256s
-  "built_at": "2026-07-03T14:27:50Z",
-  "data_through": 20260703,        // max received_date across tables
-  "files": [ { "name", "size", "sha256", "rows" }, ... ],
-  "stats": { "filers", "reports", "contributions", "expenditures" }
-}
+All fields are nullable in Parquet because TEC publishes blanks. `INTEGER` dates are TEC `YYYYMMDD` values for compatibility; amounts are `DOUBLE` as required by the browser data contract. `VARCHAR` retains leading zeroes in account IDs and postal codes.
+
+### `filers.parquet` (20,297 rows; eager)
+
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | VARCHAR | TEC filer account (`filerIdent`). |
+| `name` | VARCHAR | TEC filer display name. |
+| `type` | VARCHAR | TEC filer type code. |
+| `party` | VARCHAR | Compatibility field; null in the source build and filled by the frontend party-tag layer when available. |
+| `office_sought`, `district_sought` | VARCHAR | CTA office and district sought. |
+| `office_held`, `district_held` | VARCHAR | Office and district held. |
+| `street_addr1`, `street_addr2` | VARCHAR | Filer street address lines. |
+| `city`, `state`, `county`, `country`, `postal_code`, `zip5`, `region` | VARCHAR | Filer street locality, postal code, validated first five ZIP digits, and non-US region. |
+| `mailing_addr1`, `mailing_addr2`, `mailing_city`, `mailing_state`, `mailing_county`, `mailing_country`, `mailing_postal_code`, `mailing_region` | VARCHAR | Filer mailing address fields. |
+| `phone`, `phone_ext` | VARCHAR | Filer primary phone and extension. |
+| `status` | VARCHAR | TEC filer status. |
+| `committee_status` | VARCHAR | Committee status code. |
+| `judicial_declaration_code` | VARCHAR | Judicial declaration-of-intent code. |
+| `unexpended_contributions_flag` | VARCHAR | TEC unexpended-contributions indicator. |
+| `modified_election_cycle_flag` | VARCHAR | Modified-election-cycle indicator. |
+| `name_type` | VARCHAR | Filer name person/entity type. |
+| `name_organization`, `name_prefix`, `name_first`, `name_last`, `name_suffix`, `name_short` | VARCHAR | Filer name components. |
+| `treasurer_type` | VARCHAR | Treasurer person/entity type. |
+| `treasurer_name_organization`, `treasurer_name_prefix`, `treasurer_name_first`, `treasurer_name_last`, `treasurer_name_suffix`, `treasurer_name_short` | VARCHAR | Treasurer name components. |
+| `treasurer_status` | VARCHAR | Treasurer status. |
+| `treasurer_effective_start`, `treasurer_effective_stop` | INTEGER | Treasurer registration dates. |
+| `treasurer_phone`, `treasurer_phone_ext` | VARCHAR | Treasurer primary phone and extension. |
+| `contest_office_sought`, `contest_district_sought` | VARCHAR | Contest office and district sought. |
+| `office_held_place`, `office_held_description` | VARCHAR | Office-held place and description. |
+| `office_sought_place`, `office_sought_description` | VARCHAR | Office-sought place and description. |
+| `effective_start`, `effective_stop` | VARCHAR | Original filer registration start and stop values; retained as strings for frontend compatibility. |
+
+### `reports.parquet` (394,645 rows; eager)
+
+| Column | Type | Meaning |
+|---|---|---|
+| `filer_id`, `filer_name` | VARCHAR | Filing account and display name. |
+| `report_id` | BIGINT | TEC report key (`reportInfoIdent`). |
+| `form_type` | VARCHAR | TEC form code. |
+| `report_type`, `report_type_2` … `report_type_10` | VARCHAR | Up to ten TEC report-type codes covered by the filing. |
+| `source_category` | VARCHAR | Report source, such as electronic or keyed. |
+| `received_date`, `due_date`, `filed_date`, `election_date` | INTEGER | Report received, due, filed, and election dates as `YYYYMMDD`. |
+| `period_start`, `period_end` | VARCHAR | Covered period dates, retained as strings for existing frontend compatibility. |
+| `total_contributions`, `total_expenditures`, `loan_balance`, `cash_on_hand` | DOUBLE | TEC cover totals and balances. |
+| `no_activity_flag` | VARCHAR | No-activity indicator. |
+| `political_party`, `political_division`, `political_party_county` | VARCHAR | Cover party and political-division fields. |
+| `timely_correction_flag`, `semiannual_flag` | VARCHAR | Correction and semiannual indicators. |
+| `election_type` | VARCHAR | Election type code. |
+| `filer_type` | VARCHAR | Filer person/entity type on the report. |
+| `filer_name_organization`, `filer_name_prefix`, `filer_name_first`, `filer_name_last`, `filer_name_suffix`, `filer_name_short` | VARCHAR | Filer name components copied from the cover. |
+| `filer_street_addr1`, `filer_street_addr2`, `filer_city`, `filer_state`, `filer_country`, `filer_postal_code`, `filer_zip5`, `filer_region` | VARCHAR | Filer street address and validated ZIP5 on the report. |
+
+### `contributions_2020.parquet` (18,169,116 rows; eager)
+
+### `pre2020_contributions.parquet` (15,623,678 rows; lazy; 289,261,080 bytes in the local build)
+
+These two tables have the same 42-column schema. The second contains the active, nonzero regular contribution rows dated before 2020-01-01.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `report_id` | BIGINT | TEC report key. |
+| `form_type` | VARCHAR | TEC form code. |
+| `schedule`, `schedule_type` | VARCHAR | TEC schedule/form code; `schedule_type` is a compatibility alias. |
+| `filer_id`, `filer_name` | VARCHAR | Recipient filer account and name. |
+| `contribution_id` | BIGINT | TEC contribution key. |
+| `date`, `received_date` | INTEGER | Contribution and report-received dates as `YYYYMMDD`. |
+| `amount` | DOUBLE | Reported contribution amount. |
+| `description` | VARCHAR | Contribution description. |
+| `itemized_flag`, `travel_flag` | VARCHAR | TEC itemization and associated-travel indicators. |
+| `contributor_type` | VARCHAR | Contributor person/entity type. |
+| `contributor_name_organization` | VARCHAR | Organization name for entity contributors. |
+| `contributor_name_prefix`, `contributor_name_first`, `contributor_name_middle`, `contributor_name_last`, `contributor_name_suffix`, `contributor_name_short` | VARCHAR | Contributor name components. TEC has no middle-name field, so `contributor_name_middle` is always null rather than inferred. |
+| `contributor_name` | VARCHAR | Display name: organization for entities, otherwise concatenated prefix, first, last, and suffix. |
+| `contributor_city`, `contributor_state`, `contributor_county`, `contributor_country`, `contributor_postal_code`, `contributor_zip5`, `contributor_zip`, `contributor_region` | VARCHAR | TEC contributor locality/postal fields; `*_zip5` and compatibility `*_zip` are populated only for a valid ZIP or ZIP+4. No contributor street lines are published. |
+| `contributor_employer`, `contributor_occupation`, `contributor_job_title` | VARCHAR | Contributor employment fields. |
+| `contributor_pac_fein`, `contributor_oos_pac_flag` | VARCHAR | Out-of-state PAC FEC ID and indicator. |
+| `contributor_law_firm_name`, `contributor_spouse_law_firm_name`, `contributor_parent1_law_firm_name`, `contributor_parent2_law_firm_name` | VARCHAR | Contributor law-firm relationship fields. |
+| `in_kind` | BOOLEAN | True for schedules `A2`, `AS2`, `C2`, or `C4`; false for other schedules. |
+| `contribution_type` | VARCHAR | Compatibility alias for the schedule code. |
+| `in_kind_description` | VARCHAR | Description when `in_kind` is true; otherwise null. |
+
+### `expenditures.parquet` (4,514,741 rows; eager)
+
+| Column | Type | Meaning |
+|---|---|---|
+| `report_id` | BIGINT | TEC report key. |
+| `form_type`, `schedule` | VARCHAR | TEC form and schedule codes. |
+| `filer_id`, `filer_name` | VARCHAR | Paying filer account and name. |
+| `expenditure_id` | BIGINT | TEC expenditure key. |
+| `date`, `received_date` | INTEGER | Expenditure and report-received dates as `YYYYMMDD`. |
+| `amount` | DOUBLE | Reported expenditure amount. |
+| `description` | VARCHAR | Expenditure description. |
+| `category_code`, `category` | VARCHAR | TEC expenditure category code and description. |
+| `itemized_flag`, `travel_flag`, `political_expenditure_flag`, `reimbursement_intended_flag`, `source_corporate_funds_flag`, `capital_living_expense_flag` | VARCHAR | TEC expenditure indicators. |
+| `payee_type` | VARCHAR | Payee person/entity type. |
+| `payee_name_organization`, `payee_name_prefix`, `payee_name_first`, `payee_name_middle`, `payee_name_last`, `payee_name_suffix`, `payee_name_short` | VARCHAR | Payee name components; middle name is a null placeholder because TEC has no field. |
+| `payee_name` | VARCHAR | Display name: organization for entities, otherwise concatenated person name components. |
+| `payee_city`, `payee_state`, `payee_county`, `payee_country`, `payee_postal_code`, `payee_zip5`, `payee_zip`, `payee_region` | VARCHAR | Payee locality and validated ZIP5. Full street address is in the lazy sidecar. |
+| `credit_card_issuer` | VARCHAR | TEC credit-card issuer field. |
+| `repayment_date` | INTEGER | Repayment date as `YYYYMMDD`. |
+| `expenditure_type` | VARCHAR | Compatibility alias for the schedule code. |
+| `reimbursement_expected` | VARCHAR | Compatibility alias for the reimbursement-intended flag. |
+
+### `expenditure_addresses.parquet` (4,514,741 rows; lazy)
+
+| Column | Type | Meaning |
+|---|---|---|
+| `expenditure_id` | BIGINT | Join key to `expenditures.parquet`. |
+| `payee_street_1`, `payee_street_2` | VARCHAR | TEC payee street address lines. |
+| `payee_city`, `payee_state` | VARCHAR | Payee city and state. |
+| `payee_postal_code` | VARCHAR | Full TEC postal code, including ZIP+4 where supplied. |
+
+### `loans.parquet` (17,202 rows; eager)
+
+| Column | Type | Meaning |
+|---|---|---|
+| `report_id` | BIGINT | TEC report key. |
+| `form_type`, `schedule` | VARCHAR | TEC form and loan schedule codes. |
+| `filer_id`, `filer_name` | VARCHAR | Borrowing filer account and name. |
+| `loan_id` | BIGINT | TEC loan key. |
+| `date`, `maturity_date` | INTEGER | Loan and maturity dates as `YYYYMMDD`. |
+| `amount`, `payment_amount`, `guarantee_amount` | DOUBLE | Loan, payment, and guarantee amounts. |
+| `description` | VARCHAR | Loan description. |
+| `interest_rate` | DOUBLE | Reported interest rate when numeric. |
+| `collateral_flag`, `collateral_description`, `loan_status`, `payment_made_flag`, `payment_source`, `guaranteed_flag`, `financial_institution_flag` | VARCHAR | TEC loan terms, status, payment, guarantee, and institution fields. |
+| `lender_type` | VARCHAR | Lender person/entity type. |
+| `lender_name_organization`, `lender_name_prefix`, `lender_name_first`, `lender_name_last`, `lender_name_suffix`, `lender_name_short`, `lender_name` | VARCHAR | Lender identity components and display name. |
+| `lender_city`, `lender_state`, `lender_country`, `lender_postal_code`, `lender_zip5`, `lender_region` | VARCHAR | Lender locality/postal fields and validated ZIP5. |
+| `lender_employer`, `lender_occupation`, `lender_job_title` | VARCHAR | Lender employment fields. |
+| `lender_pac_fein`, `lender_oos_pac_flag` | VARCHAR | Out-of-state PAC lender FEC ID and indicator. |
+| `guarantor_count` | INTEGER | Count of populated TEC guarantor slots, up to five. |
+| `is_candidate_loan` | BOOLEAN | Conservative derived candidate/officeholder self-lending flag described above. |
+
+### `candidate_links.parquet` (211,162 rows; eager)
+
+| Column | Type | Meaning |
+|---|---|---|
+| `link_id` | VARCHAR | Synthetic stable pair `transaction_id:beneficiary_candidate_id`; TEC supplies no separate link ID. |
+| `transaction_id` | BIGINT | Expenditure ID referenced by the link. |
+| `transaction_type` | VARCHAR | Always `expenditure` for this TEC file. |
+| `report_id`, `received_date` | BIGINT / INTEGER | TEC report key and report-received date. |
+| `filer_id` | VARCHAR | Spending filer account. |
+| `beneficiary_filer_id`, `beneficiary_candidate_id` | VARCHAR | TEC `expendPersentId`, the candidate unique identifier; retained under both semantic names for consumers. |
+| `beneficiary_type` | VARCHAR | Candidate person/entity type. |
+| `beneficiary_name_organization`, `beneficiary_name_prefix`, `beneficiary_name_first`, `beneficiary_name_last`, `beneficiary_name_suffix`, `beneficiary_name_short`, `beneficiary_name` | VARCHAR | Beneficiary candidate identity components and display name. |
+| `office`, `district` | VARCHAR | Preferred office/district, seeking office first and held office second. |
+| `office_sought`, `district_sought`, `office_held`, `district_held` | VARCHAR | Candidate office and district fields. |
+| `date` | INTEGER | Referenced expenditure date as `YYYYMMDD`. |
+| `amount` | DOUBLE | Referenced expenditure amount. |
+| `description` | VARCHAR | Referenced expenditure description. |
+| `category_code`, `category` | VARCHAR | Referenced expenditure category. |
+| `political_expenditure_flag` | VARCHAR | Referenced political-expenditure indicator. |
+
+## Manifest v2
+
+The manifest retains the schema-1 keys `schema`, `version`, `built_at`, `data_through`, `source`, `files`, and `stats`. `schema` is now `2`; each `files` entry adds `lazy`, and the existing stats object adds `loans` and `candidate_links`. The `tables` object contains per-file diagnostics and remains additive. A schema-1 frontend can continue using the existing file names, sizes, hashes, row counts, and four original stats keys.
+
+`lazy: true` is set for `pre2020_contributions.parquet` and `expenditure_addresses.parquet`; all other published files are eager. The manifest is uploaded after all Parquet files.
+
+## Validation and local output
+
+The refresh rejects structural failures even with `--force`: empty tables, null or duplicate transaction IDs, exact duplicate rows, and transaction report IDs missing from active `reports.parquet`. It also warns/rejects table shrinkage over 2% and any `data_through` regression, with the existing three-dump auto-accept behavior for repeated real TEC restatements. The schema contract is checked with:
+
+```bash
+TEC_BIN_DIR="$PWD/tmp/d1/duckdb-bin" python3 scripts/refresh/test_schema_contract.py
 ```
 
-How the frontend uses it:
-
-- **Cache invalidation** — IndexedDB entries are tagged with the file's
-  `sha256`. A refresh invalidates exactly the files that changed; code
-  deploys never force a re-download. (Historically this required a
-  manual `DB_VERSION` bump that nuked all ~290 MB for every user.)
-- **Freshness display** — footer "Records from 2020 through …" line,
-  homepage stats and Data Coverage panel, loader download size. If
-  `built_at` is more than 4 days old the footer shows "refresh overdue".
-- **Fallback** — if the manifest fetch fails, the frontend falls back to
-  a built-in file list and accepts whatever is cached (offline keeps
-  working).
-
-## Scheduling
-
-Production runs on a schedule (twice daily) from a NAS with plenty of
-disk; any always-on box works. Wrap with `scripts/refresh/run_refresh.sh`
-style logging and let the skip-if-unchanged check make extra runs free.
-Around filing deadlines (Jan 15, Jul 15, 30-day, 8-day) TEC republishes
-more often — the pipeline picks up whatever is there on each run.
+The completed local build is in `data/`. It is gitignored, as are the downloaded archive and DuckDB scratch files under `tmp/`.

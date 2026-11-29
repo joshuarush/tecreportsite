@@ -1,93 +1,455 @@
--- Build parquet files from TEC CSV dump
--- Usage: duckdb < scripts/build_parquet.sql
+-- Armadollar TEC schema v2 build.
+-- Run from a staging directory containing csv_source/ and data/ directories.
+-- The refresh runner sets memory_limit, temp_directory, and
+-- preserve_insertion_order before reading this file.
 
--- === FILERS ===
+-- The TEC contribution layout has no contributor street-address lines. It
+-- provides city/state/country/postal fields, which are retained below. Do not
+-- add invented contributor address lines to this table.
+
+-- === FILERS: one deterministic registration row per filer id ===
+COPY (
+  WITH raw AS (
+    SELECT *, ROW_NUMBER() OVER () AS source_row
+    FROM read_csv_auto('csv_source/filers.csv', header=true, all_varchar=true)
+  ), ranked AS (
+    SELECT
+      NULLIF(TRIM(filerIdent), '') AS id,
+      NULLIF(TRIM(filerName), '') AS name,
+      NULLIF(TRIM(filerTypeCd), '') AS type,
+      NULL::VARCHAR AS party,
+      NULLIF(TRIM(ctaSeekOfficeCd), '') AS office_sought,
+      NULLIF(TRIM(ctaSeekOfficeDistrict), '') AS district_sought,
+      NULLIF(TRIM(filerHoldOfficeCd), '') AS office_held,
+      NULLIF(TRIM(filerHoldOfficeDistrict), '') AS district_held,
+      NULLIF(TRIM(filerStreetAddr1), '') AS street_addr1,
+      NULLIF(TRIM(filerStreetAddr2), '') AS street_addr2,
+      NULLIF(TRIM(filerStreetCity), '') AS city,
+      NULLIF(TRIM(filerStreetStateCd), '') AS state,
+      NULLIF(TRIM(filerStreetCountyCd), '') AS county,
+      NULLIF(TRIM(filerStreetCountryCd), '') AS country,
+      NULLIF(TRIM(filerStreetPostalCode), '') AS postal_code,
+      CASE WHEN regexp_matches(TRIM(filerStreetPostalCode), '^[0-9]{5}([ -][0-9]{4})?$')
+        THEN SUBSTR(TRIM(filerStreetPostalCode), 1, 5) END AS zip5,
+      NULLIF(TRIM(filerStreetRegion), '') AS region,
+      NULLIF(TRIM(filerMailingAddr1), '') AS mailing_addr1,
+      NULLIF(TRIM(filerMailingAddr2), '') AS mailing_addr2,
+      NULLIF(TRIM(filerMailingCity), '') AS mailing_city,
+      NULLIF(TRIM(filerMailingStateCd), '') AS mailing_state,
+      NULLIF(TRIM(filerMailingCountyCd), '') AS mailing_county,
+      NULLIF(TRIM(filerMailingCountryCd), '') AS mailing_country,
+      NULLIF(TRIM(filerMailingPostalCode), '') AS mailing_postal_code,
+      NULLIF(TRIM(filerMailingRegion), '') AS mailing_region,
+      NULLIF(TRIM(filerPrimaryPhoneNumber), '') AS phone,
+      NULLIF(TRIM(filerPrimaryPhoneExt), '') AS phone_ext,
+      NULLIF(TRIM(filerFilerpersStatusCd), '') AS status,
+      NULLIF(TRIM(committeeStatusCd), '') AS committee_status,
+      NULLIF(TRIM(filerJdiCd), '') AS judicial_declaration_code,
+      NULLIF(TRIM(unexpendContribFilerFlag), '') AS unexpended_contributions_flag,
+      NULLIF(TRIM(modifiedElectCycleFlag), '') AS modified_election_cycle_flag,
+      NULLIF(TRIM(filerPersentTypeCd), '') AS name_type,
+      NULLIF(TRIM(filerNameOrganization), '') AS name_organization,
+      NULLIF(TRIM(filerNamePrefixCd), '') AS name_prefix,
+      NULLIF(TRIM(filerNameFirst), '') AS name_first,
+      NULLIF(TRIM(filerNameLast), '') AS name_last,
+      NULLIF(TRIM(filerNameSuffixCd), '') AS name_suffix,
+      NULLIF(TRIM(filerNameShort), '') AS name_short,
+      NULLIF(TRIM(treasPersentTypeCd), '') AS treasurer_type,
+      NULLIF(TRIM(treasNameOrganization), '') AS treasurer_name_organization,
+      NULLIF(TRIM(treasNamePrefixCd), '') AS treasurer_name_prefix,
+      NULLIF(TRIM(treasNameFirst), '') AS treasurer_name_first,
+      NULLIF(TRIM(treasNameLast), '') AS treasurer_name_last,
+      NULLIF(TRIM(treasNameSuffixCd), '') AS treasurer_name_suffix,
+      NULLIF(TRIM(treasNameShort), '') AS treasurer_name_short,
+      NULLIF(TRIM(treasFilerpersStatusCd), '') AS treasurer_status,
+      TRY_CAST(NULLIF(TRIM(treasEffStartDt), '') AS INTEGER) AS treasurer_effective_start,
+      TRY_CAST(NULLIF(TRIM(treasEffStopDt), '') AS INTEGER) AS treasurer_effective_stop,
+      NULLIF(TRIM(treasPrimaryPhoneNumber), '') AS treasurer_phone,
+      NULLIF(TRIM(treasPrimaryPhoneExt), '') AS treasurer_phone_ext,
+      NULLIF(TRIM(contestSeekOfficeCd), '') AS contest_office_sought,
+      NULLIF(TRIM(contestSeekOfficeDistrict), '') AS contest_district_sought,
+      NULLIF(TRIM(filerHoldOfficePlace), '') AS office_held_place,
+      NULLIF(TRIM(filerHoldOfficeDescr), '') AS office_held_description,
+      NULLIF(TRIM(ctaSeekOfficePlace), '') AS office_sought_place,
+      NULLIF(TRIM(ctaSeekOfficeDescr), '') AS office_sought_description,
+      NULLIF(TRIM(filerEffStartDt), '') AS effective_start,
+      NULLIF(TRIM(filerEffStopDt), '') AS effective_stop,
+      ROW_NUMBER() OVER (
+        PARTITION BY NULLIF(TRIM(filerIdent), '')
+        ORDER BY TRY_CAST(NULLIF(TRIM(filerEffStartDt), '') AS INTEGER) DESC NULLS LAST,
+                 source_row DESC
+      ) AS rn
+    FROM raw
+  )
+  SELECT * EXCLUDE (rn) FROM ranked WHERE rn = 1 AND id IS NOT NULL
+  ORDER BY id
+) TO 'data/filers.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+
+-- === CONTRIBUTIONS CORE (2020+, active regular reports only) ===
 COPY (
   SELECT
-    filerIdent AS id,
-    filerName AS name,
-    filerTypeCd AS type,
-    NULL::VARCHAR AS party,
-    ctaSeekOfficeCd AS office_sought,
-    ctaSeekOfficeDistrict AS district_sought,
-    filerHoldOfficeCd AS office_held,
-    filerHoldOfficeDistrict AS district_held,
-    filerStreetCity AS city,
-    filerStreetStateCd AS state,
-    filerFilerpersStatusCd AS status,
-    filerEffStartDt AS effective_start,
-    filerEffStopDt AS effective_stop
-  FROM read_csv_auto('csv_source/filers.csv', header=true, all_varchar=true)
-) TO 'data/filers.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
-
--- === CONTRIBUTIONS (2020+) ===
-COPY (
-  SELECT
-    filerIdent AS filer_id,
-    filerName AS filer_name,
-    TRY_CAST(NULLIF(contributionInfoId, '') AS BIGINT) AS contribution_id,
-    TRY_CAST(NULLIF(contributionDt, '') AS INTEGER) AS date,
-    TRY_CAST(NULLIF(receivedDt, '') AS INTEGER) AS received_date,
-    TRY_CAST(NULLIF(contributionAmount, '') AS DOUBLE) AS amount,
-    contributionDescr AS description,
-    CASE
-      WHEN contributorPersentTypeCd = 'ENTITY' THEN NULLIF(contributorNameOrganization, '')
-      ELSE NULLIF(TRIM(
-        COALESCE(contributorNameFirst, '') || ' ' || COALESCE(contributorNameLast, '')
-      ), '')
+    NULLIF(TRIM(reportInfoIdent), '')::BIGINT AS report_id,
+    NULLIF(TRIM(formTypeCd), '') AS form_type,
+    NULLIF(TRIM(schedFormTypeCd), '') AS schedule,
+    NULLIF(TRIM(schedFormTypeCd), '') AS schedule_type,
+    NULLIF(TRIM(filerIdent), '') AS filer_id,
+    NULLIF(TRIM(filerName), '') AS filer_name,
+    NULLIF(TRIM(contributionInfoId), '')::BIGINT AS contribution_id,
+    TRY_CAST(NULLIF(TRIM(contributionDt), '') AS INTEGER) AS date,
+    TRY_CAST(NULLIF(TRIM(receivedDt), '') AS INTEGER) AS received_date,
+    TRY_CAST(NULLIF(TRIM(contributionAmount), '') AS DOUBLE) AS amount,
+    NULLIF(TRIM(contributionDescr), '') AS description,
+    NULLIF(TRIM(itemizeFlag), '') AS itemized_flag,
+    NULLIF(TRIM(travelFlag), '') AS travel_flag,
+    NULLIF(TRIM(contributorPersentTypeCd), '') AS contributor_type,
+    NULLIF(TRIM(contributorNameOrganization), '') AS contributor_name_organization,
+    NULLIF(TRIM(contributorNamePrefixCd), '') AS contributor_name_prefix,
+    NULLIF(TRIM(contributorNameFirst), '') AS contributor_name_first,
+    NULL::VARCHAR AS contributor_name_middle,
+    NULLIF(TRIM(contributorNameLast), '') AS contributor_name_last,
+    NULLIF(TRIM(contributorNameSuffixCd), '') AS contributor_name_suffix,
+    NULLIF(TRIM(contributorNameShort), '') AS contributor_name_short,
+    CASE WHEN UPPER(TRIM(contributorPersentTypeCd)) = 'ENTITY'
+      THEN NULLIF(TRIM(contributorNameOrganization), '')
+      ELSE NULLIF(CONCAT_WS(' ', NULLIF(TRIM(contributorNamePrefixCd), ''),
+        NULLIF(TRIM(contributorNameFirst), ''), NULLIF(TRIM(contributorNameLast), ''),
+        NULLIF(TRIM(contributorNameSuffixCd), '')), '')
     END AS contributor_name,
-    contributorPersentTypeCd AS contributor_type,
-    contributorStreetCity AS contributor_city,
-    contributorStreetStateCd AS contributor_state,
-    contributorEmployer AS contributor_employer,
-    contributorOccupation AS contributor_occupation
+    NULLIF(TRIM(contributorStreetCity), '') AS contributor_city,
+    NULLIF(TRIM(contributorStreetStateCd), '') AS contributor_state,
+    NULLIF(TRIM(contributorStreetCountyCd), '') AS contributor_county,
+    NULLIF(TRIM(contributorStreetCountryCd), '') AS contributor_country,
+    NULLIF(TRIM(contributorStreetPostalCode), '') AS contributor_postal_code,
+    CASE WHEN regexp_matches(TRIM(contributorStreetPostalCode), '^[0-9]{5}([ -][0-9]{4})?$')
+      THEN SUBSTR(TRIM(contributorStreetPostalCode), 1, 5) END AS contributor_zip5,
+    CASE WHEN regexp_matches(TRIM(contributorStreetPostalCode), '^[0-9]{5}([ -][0-9]{4})?$')
+      THEN SUBSTR(TRIM(contributorStreetPostalCode), 1, 5) END AS contributor_zip,
+    NULLIF(TRIM(contributorStreetRegion), '') AS contributor_region,
+    NULLIF(TRIM(contributorEmployer), '') AS contributor_employer,
+    NULLIF(TRIM(contributorOccupation), '') AS contributor_occupation,
+    NULLIF(TRIM(contributorJobTitle), '') AS contributor_job_title,
+    NULLIF(TRIM(contributorPacFein), '') AS contributor_pac_fein,
+    NULLIF(TRIM(contributorOosPacFlag), '') AS contributor_oos_pac_flag,
+    NULLIF(TRIM(contributorLawFirmName), '') AS contributor_law_firm_name,
+    NULLIF(TRIM(contributorSpouseLawFirmName), '') AS contributor_spouse_law_firm_name,
+    NULLIF(TRIM(contributorParent1LawFirmName), '') AS contributor_parent1_law_firm_name,
+    NULLIF(TRIM(contributorParent2LawFirmName), '') AS contributor_parent2_law_firm_name,
+    UPPER(TRIM(schedFormTypeCd)) IN ('A2', 'AS2', 'C2', 'C4') AS in_kind,
+    NULLIF(TRIM(schedFormTypeCd), '') AS contribution_type,
+    CASE WHEN UPPER(TRIM(schedFormTypeCd)) IN ('A2', 'AS2', 'C2', 'C4')
+      THEN NULLIF(TRIM(contributionDescr), '') END AS in_kind_description
   FROM read_csv_auto('csv_source/contribs_*.csv', header=true, all_varchar=true, union_by_name=true)
-  WHERE COALESCE(infoOnlyFlag, 'N') != 'Y'
-    AND TRY_CAST(NULLIF(contributionAmount, '') AS DOUBLE) != 0
-    AND TRY_CAST(NULLIF(contributionDt, '') AS INTEGER) >= 20200101
-) TO 'data/contributions_2020.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
+  WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
+    AND TRY_CAST(NULLIF(TRIM(contributionAmount), '') AS DOUBLE) <> 0
+    AND TRY_CAST(NULLIF(TRIM(contributionDt), '') AS INTEGER) >= 20200101
+  ORDER BY filer_id, date
+) TO 'data/contributions_2020.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
 
--- === EXPENDITURES ===
+-- === PRE-2020 CONTRIBUTIONS (same schema as the core table) ===
 COPY (
   SELECT
-    filerIdent AS filer_id,
-    filerName AS filer_name,
-    TRY_CAST(NULLIF(expendInfoId, '') AS BIGINT) AS expenditure_id,
-    TRY_CAST(NULLIF(expendDt, '') AS INTEGER) AS date,
-    TRY_CAST(NULLIF(receivedDt, '') AS INTEGER) AS received_date,
-    TRY_CAST(NULLIF(expendAmount, '') AS DOUBLE) AS amount,
-    expendDescr AS description,
-    expendCatCd AS category_code,
-    expendCatDescr AS category,
-    CASE
-      WHEN payeePersentTypeCd = 'ENTITY' THEN NULLIF(payeeNameOrganization, '')
-      ELSE NULLIF(TRIM(
-        COALESCE(payeeNameFirst, '') || ' ' || COALESCE(payeeNameLast, '')
-      ), '')
+    NULLIF(TRIM(reportInfoIdent), '')::BIGINT AS report_id,
+    NULLIF(TRIM(formTypeCd), '') AS form_type,
+    NULLIF(TRIM(schedFormTypeCd), '') AS schedule,
+    NULLIF(TRIM(schedFormTypeCd), '') AS schedule_type,
+    NULLIF(TRIM(filerIdent), '') AS filer_id,
+    NULLIF(TRIM(filerName), '') AS filer_name,
+    NULLIF(TRIM(contributionInfoId), '')::BIGINT AS contribution_id,
+    TRY_CAST(NULLIF(TRIM(contributionDt), '') AS INTEGER) AS date,
+    TRY_CAST(NULLIF(TRIM(receivedDt), '') AS INTEGER) AS received_date,
+    TRY_CAST(NULLIF(TRIM(contributionAmount), '') AS DOUBLE) AS amount,
+    NULLIF(TRIM(contributionDescr), '') AS description,
+    NULLIF(TRIM(itemizeFlag), '') AS itemized_flag,
+    NULLIF(TRIM(travelFlag), '') AS travel_flag,
+    NULLIF(TRIM(contributorPersentTypeCd), '') AS contributor_type,
+    NULLIF(TRIM(contributorNameOrganization), '') AS contributor_name_organization,
+    NULLIF(TRIM(contributorNamePrefixCd), '') AS contributor_name_prefix,
+    NULLIF(TRIM(contributorNameFirst), '') AS contributor_name_first,
+    NULL::VARCHAR AS contributor_name_middle,
+    NULLIF(TRIM(contributorNameLast), '') AS contributor_name_last,
+    NULLIF(TRIM(contributorNameSuffixCd), '') AS contributor_name_suffix,
+    NULLIF(TRIM(contributorNameShort), '') AS contributor_name_short,
+    CASE WHEN UPPER(TRIM(contributorPersentTypeCd)) = 'ENTITY'
+      THEN NULLIF(TRIM(contributorNameOrganization), '')
+      ELSE NULLIF(CONCAT_WS(' ', NULLIF(TRIM(contributorNamePrefixCd), ''),
+        NULLIF(TRIM(contributorNameFirst), ''), NULLIF(TRIM(contributorNameLast), ''),
+        NULLIF(TRIM(contributorNameSuffixCd), '')), '')
+    END AS contributor_name,
+    NULLIF(TRIM(contributorStreetCity), '') AS contributor_city,
+    NULLIF(TRIM(contributorStreetStateCd), '') AS contributor_state,
+    NULLIF(TRIM(contributorStreetCountyCd), '') AS contributor_county,
+    NULLIF(TRIM(contributorStreetCountryCd), '') AS contributor_country,
+    NULLIF(TRIM(contributorStreetPostalCode), '') AS contributor_postal_code,
+    CASE WHEN regexp_matches(TRIM(contributorStreetPostalCode), '^[0-9]{5}([ -][0-9]{4})?$')
+      THEN SUBSTR(TRIM(contributorStreetPostalCode), 1, 5) END AS contributor_zip5,
+    CASE WHEN regexp_matches(TRIM(contributorStreetPostalCode), '^[0-9]{5}([ -][0-9]{4})?$')
+      THEN SUBSTR(TRIM(contributorStreetPostalCode), 1, 5) END AS contributor_zip,
+    NULLIF(TRIM(contributorStreetRegion), '') AS contributor_region,
+    NULLIF(TRIM(contributorEmployer), '') AS contributor_employer,
+    NULLIF(TRIM(contributorOccupation), '') AS contributor_occupation,
+    NULLIF(TRIM(contributorJobTitle), '') AS contributor_job_title,
+    NULLIF(TRIM(contributorPacFein), '') AS contributor_pac_fein,
+    NULLIF(TRIM(contributorOosPacFlag), '') AS contributor_oos_pac_flag,
+    NULLIF(TRIM(contributorLawFirmName), '') AS contributor_law_firm_name,
+    NULLIF(TRIM(contributorSpouseLawFirmName), '') AS contributor_spouse_law_firm_name,
+    NULLIF(TRIM(contributorParent1LawFirmName), '') AS contributor_parent1_law_firm_name,
+    NULLIF(TRIM(contributorParent2LawFirmName), '') AS contributor_parent2_law_firm_name,
+    UPPER(TRIM(schedFormTypeCd)) IN ('A2', 'AS2', 'C2', 'C4') AS in_kind,
+    NULLIF(TRIM(schedFormTypeCd), '') AS contribution_type,
+    CASE WHEN UPPER(TRIM(schedFormTypeCd)) IN ('A2', 'AS2', 'C2', 'C4')
+      THEN NULLIF(TRIM(contributionDescr), '') END AS in_kind_description
+  FROM read_csv_auto('csv_source/contribs_*.csv', header=true, all_varchar=true, union_by_name=true)
+  WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
+    AND TRY_CAST(NULLIF(TRIM(contributionAmount), '') AS DOUBLE) <> 0
+    AND TRY_CAST(NULLIF(TRIM(contributionDt), '') AS INTEGER) < 20200101
+  ORDER BY filer_id, date
+) TO 'data/pre2020_contributions.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+
+-- === EXPENDITURES CORE (active regular reports only) ===
+COPY (
+  SELECT
+    NULLIF(TRIM(reportInfoIdent), '')::BIGINT AS report_id,
+    NULLIF(TRIM(formTypeCd), '') AS form_type,
+    NULLIF(TRIM(schedFormTypeCd), '') AS schedule,
+    NULLIF(TRIM(filerIdent), '') AS filer_id,
+    NULLIF(TRIM(filerName), '') AS filer_name,
+    NULLIF(TRIM(expendInfoId), '')::BIGINT AS expenditure_id,
+    TRY_CAST(NULLIF(TRIM(expendDt), '') AS INTEGER) AS date,
+    TRY_CAST(NULLIF(TRIM(receivedDt), '') AS INTEGER) AS received_date,
+    TRY_CAST(NULLIF(TRIM(expendAmount), '') AS DOUBLE) AS amount,
+    NULLIF(TRIM(expendDescr), '') AS description,
+    NULLIF(TRIM(expendCatCd), '') AS category_code,
+    NULLIF(TRIM(expendCatDescr), '') AS category,
+    NULLIF(TRIM(itemizeFlag), '') AS itemized_flag,
+    NULLIF(TRIM(travelFlag), '') AS travel_flag,
+    NULLIF(TRIM(politicalExpendCd), '') AS political_expenditure_flag,
+    NULLIF(TRIM(reimburseIntendedFlag), '') AS reimbursement_intended_flag,
+    NULLIF(TRIM(srcCorpContribFlag), '') AS source_corporate_funds_flag,
+    NULLIF(TRIM(capitalLivingexpFlag), '') AS capital_living_expense_flag,
+    NULLIF(TRIM(payeePersentTypeCd), '') AS payee_type,
+    NULLIF(TRIM(payeeNameOrganization), '') AS payee_name_organization,
+    NULLIF(TRIM(payeeNamePrefixCd), '') AS payee_name_prefix,
+    NULLIF(TRIM(payeeNameFirst), '') AS payee_name_first,
+    NULL::VARCHAR AS payee_name_middle,
+    NULLIF(TRIM(payeeNameLast), '') AS payee_name_last,
+    NULLIF(TRIM(payeeNameSuffixCd), '') AS payee_name_suffix,
+    NULLIF(TRIM(payeeNameShort), '') AS payee_name_short,
+    CASE WHEN UPPER(TRIM(payeePersentTypeCd)) = 'ENTITY'
+      THEN NULLIF(TRIM(payeeNameOrganization), '')
+      ELSE NULLIF(CONCAT_WS(' ', NULLIF(TRIM(payeeNamePrefixCd), ''),
+        NULLIF(TRIM(payeeNameFirst), ''), NULLIF(TRIM(payeeNameLast), ''),
+        NULLIF(TRIM(payeeNameSuffixCd), '')), '')
     END AS payee_name,
-    payeeStreetCity AS payee_city,
-    payeeStreetStateCd AS payee_state
+    NULLIF(TRIM(payeeStreetCity), '') AS payee_city,
+    NULLIF(TRIM(payeeStreetStateCd), '') AS payee_state,
+    NULLIF(TRIM(payeeStreetCountyCd), '') AS payee_county,
+    NULLIF(TRIM(payeeStreetCountryCd), '') AS payee_country,
+    NULLIF(TRIM(payeeStreetPostalCode), '') AS payee_postal_code,
+    CASE WHEN regexp_matches(TRIM(payeeStreetPostalCode), '^[0-9]{5}([ -][0-9]{4})?$')
+      THEN SUBSTR(TRIM(payeeStreetPostalCode), 1, 5) END AS payee_zip5,
+    CASE WHEN regexp_matches(TRIM(payeeStreetPostalCode), '^[0-9]{5}([ -][0-9]{4})?$')
+      THEN SUBSTR(TRIM(payeeStreetPostalCode), 1, 5) END AS payee_zip,
+    NULLIF(TRIM(payeeStreetRegion), '') AS payee_region,
+    NULLIF(TRIM(creditCardIssuer), '') AS credit_card_issuer,
+    TRY_CAST(NULLIF(TRIM(repaymentDt), '') AS INTEGER) AS repayment_date,
+    NULLIF(TRIM(schedFormTypeCd), '') AS expenditure_type,
+    NULLIF(TRIM(reimburseIntendedFlag), '') AS reimbursement_expected
   FROM read_csv_auto('csv_source/expend_*.csv', header=true, all_varchar=true, union_by_name=true)
-  WHERE COALESCE(infoOnlyFlag, 'N') != 'Y'
-    AND TRY_CAST(NULLIF(expendAmount, '') AS DOUBLE) != 0
-) TO 'data/expenditures.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
+  WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
+    AND TRY_CAST(NULLIF(TRIM(expendAmount), '') AS DOUBLE) <> 0
+  ORDER BY filer_id, date
+) TO 'data/expenditures.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
 
--- === REPORTS ===
+-- === PAYEE ADDRESS SIDECAR (same active/nonzero rows as expenditures) ===
 COPY (
   SELECT
-    filerIdent AS filer_id,
-    filerName AS filer_name,
-    TRY_CAST(NULLIF(reportInfoIdent, '') AS BIGINT) AS report_id,
-    formTypeCd AS form_type,
-    reportTypeCd1 AS report_type,
-    TRY_CAST(NULLIF(receivedDt, '') AS INTEGER) AS received_date,
-    TRY_CAST(NULLIF(filedDt, '') AS INTEGER) AS filed_date,
-    periodStartDt AS period_start,
-    periodEndDt AS period_end,
-    TRY_CAST(NULLIF(totalContribAmount, '') AS DOUBLE) AS total_contributions,
-    TRY_CAST(NULLIF(totalExpendAmount, '') AS DOUBLE) AS total_expenditures,
-    TRY_CAST(NULLIF(loanBalanceAmount, '') AS DOUBLE) AS loan_balance,
-    TRY_CAST(NULLIF(contribsMaintainedAmount, '') AS DOUBLE) AS cash_on_hand
+    NULLIF(TRIM(expendInfoId), '')::BIGINT AS expenditure_id,
+    NULLIF(TRIM(payeeStreetAddr1), '') AS payee_street_1,
+    NULLIF(TRIM(payeeStreetAddr2), '') AS payee_street_2,
+    NULLIF(TRIM(payeeStreetCity), '') AS payee_city,
+    NULLIF(TRIM(payeeStreetStateCd), '') AS payee_state,
+    NULLIF(TRIM(payeeStreetPostalCode), '') AS payee_postal_code
+  FROM read_csv_auto('csv_source/expend_*.csv', header=true, all_varchar=true, union_by_name=true)
+  WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
+    AND TRY_CAST(NULLIF(TRIM(expendAmount), '') AS DOUBLE) <> 0
+  ORDER BY expenditure_id
+) TO 'data/expenditure_addresses.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+
+-- === LOANS (active reports only) ===
+COPY (
+  SELECT
+    NULLIF(TRIM(reportInfoIdent), '')::BIGINT AS report_id,
+    NULLIF(TRIM(formTypeCd), '') AS form_type,
+    NULLIF(TRIM(schedFormTypeCd), '') AS schedule,
+    NULLIF(TRIM(filerIdent), '') AS filer_id,
+    NULLIF(TRIM(filerName), '') AS filer_name,
+    NULLIF(TRIM(loanInfoId), '')::BIGINT AS loan_id,
+    TRY_CAST(NULLIF(TRIM(loanDt), '') AS INTEGER) AS date,
+    TRY_CAST(NULLIF(TRIM(loanAmount), '') AS DOUBLE) AS amount,
+    NULLIF(TRIM(loanDescr), '') AS description,
+    TRY_CAST(NULLIF(TRIM(interestRate), '') AS DOUBLE) AS interest_rate,
+    TRY_CAST(NULLIF(TRIM(maturityDt), '') AS INTEGER) AS maturity_date,
+    NULLIF(TRIM(collateralFlag), '') AS collateral_flag,
+    NULLIF(TRIM(collateralDescr), '') AS collateral_description,
+    NULLIF(TRIM(loanStatusCd), '') AS loan_status,
+    NULLIF(TRIM(paymentMadeFlag), '') AS payment_made_flag,
+    TRY_CAST(NULLIF(TRIM(paymentAmount), '') AS DOUBLE) AS payment_amount,
+    NULLIF(TRIM(paymentSource), '') AS payment_source,
+    NULLIF(TRIM(loanGuaranteedFlag), '') AS guaranteed_flag,
+    NULLIF(TRIM(financialInstitutionFlag), '') AS financial_institution_flag,
+    TRY_CAST(NULLIF(TRIM(loanGuaranteeAmount), '') AS DOUBLE) AS guarantee_amount,
+    NULLIF(TRIM(lenderPersentTypeCd), '') AS lender_type,
+    NULLIF(TRIM(lenderNameOrganization), '') AS lender_name_organization,
+    NULLIF(TRIM(lenderNamePrefixCd), '') AS lender_name_prefix,
+    NULLIF(TRIM(lenderNameFirst), '') AS lender_name_first,
+    NULLIF(TRIM(lenderNameLast), '') AS lender_name_last,
+    NULLIF(TRIM(lenderNameSuffixCd), '') AS lender_name_suffix,
+    NULLIF(TRIM(lenderNameShort), '') AS lender_name_short,
+    CASE WHEN UPPER(TRIM(lenderPersentTypeCd)) = 'ENTITY'
+      THEN NULLIF(TRIM(lenderNameOrganization), '')
+      ELSE NULLIF(CONCAT_WS(' ', NULLIF(TRIM(lenderNamePrefixCd), ''),
+        NULLIF(TRIM(lenderNameFirst), ''), NULLIF(TRIM(lenderNameLast), ''),
+        NULLIF(TRIM(lenderNameSuffixCd), '')), '')
+    END AS lender_name,
+    NULLIF(TRIM(lenderStreetCity), '') AS lender_city,
+    NULLIF(TRIM(lenderStreetStateCd), '') AS lender_state,
+    NULLIF(TRIM(lenderStreetCountryCd), '') AS lender_country,
+    NULLIF(TRIM(lenderStreetPostalCode), '') AS lender_postal_code,
+    CASE WHEN regexp_matches(TRIM(lenderStreetPostalCode), '^[0-9]{5}([ -][0-9]{4})?$')
+      THEN SUBSTR(TRIM(lenderStreetPostalCode), 1, 5) END AS lender_zip5,
+    NULLIF(TRIM(lenderStreetRegion), '') AS lender_region,
+    NULLIF(TRIM(lenderEmployer), '') AS lender_employer,
+    NULLIF(TRIM(lenderOccupation), '') AS lender_occupation,
+    NULLIF(TRIM(lenderJobTitle), '') AS lender_job_title,
+    NULLIF(TRIM(lenderPacFein), '') AS lender_pac_fein,
+    NULLIF(TRIM(lenderOosPacFlag), '') AS lender_oos_pac_flag,
+    (CASE WHEN NULLIF(TRIM(guarantorPersentTypeCd1), '') IS NOT NULL THEN 1 ELSE 0 END
+      + CASE WHEN NULLIF(TRIM(guarantorPersentTypeCd2), '') IS NOT NULL THEN 1 ELSE 0 END
+      + CASE WHEN NULLIF(TRIM(guarantorPersentTypeCd3), '') IS NOT NULL THEN 1 ELSE 0 END
+      + CASE WHEN NULLIF(TRIM(guarantorPersentTypeCd4), '') IS NOT NULL THEN 1 ELSE 0 END
+      + CASE WHEN NULLIF(TRIM(guarantorPersentTypeCd5), '') IS NOT NULL THEN 1 ELSE 0 END) AS guarantor_count,
+    (UPPER(TRIM(filerTypeCd)) IN ('COH', 'CTA')
+      AND NULLIF(TRIM(lenderNameFirst), '') IS NOT NULL
+      AND NULLIF(TRIM(lenderNameLast), '') IS NOT NULL
+      AND CONTAINS(REGEXP_REPLACE(UPPER(TRIM(filerName)), '[^A-Z0-9]', '', 'g'),
+                   REGEXP_REPLACE(UPPER(TRIM(lenderNameFirst)), '[^A-Z0-9]', '', 'g'))
+      AND CONTAINS(REGEXP_REPLACE(UPPER(TRIM(filerName)), '[^A-Z0-9]', '', 'g'),
+                   REGEXP_REPLACE(UPPER(TRIM(lenderNameLast)), '[^A-Z0-9]', '', 'g'))) AS is_candidate_loan
+  FROM read_csv_auto('csv_source/loans.csv', header=true, all_varchar=true)
+  WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
+  ORDER BY filer_id, date
+) TO 'data/loans.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+
+-- === CANDIDATE BENEFICIARY LINKS (active reports only) ===
+COPY (
+  SELECT
+    CONCAT_WS(':', NULLIF(TRIM(expendInfoId), ''), NULLIF(TRIM(expendPersentId), '')) AS link_id,
+    NULLIF(TRIM(expendInfoId), '')::BIGINT AS transaction_id,
+    'expenditure'::VARCHAR AS transaction_type,
+    NULLIF(TRIM(reportInfoIdent), '')::BIGINT AS report_id,
+    TRY_CAST(NULLIF(TRIM(receivedDt), '') AS INTEGER) AS received_date,
+    NULLIF(TRIM(filerIdent), '') AS filer_id,
+    NULLIF(TRIM(expendPersentId), '') AS beneficiary_filer_id,
+    NULLIF(TRIM(expendPersentId), '') AS beneficiary_candidate_id,
+    NULLIF(TRIM(candidatePersentTypeCd), '') AS beneficiary_type,
+    NULLIF(TRIM(candidateNameOrganization), '') AS beneficiary_name_organization,
+    NULLIF(TRIM(candidateNamePrefixCd), '') AS beneficiary_name_prefix,
+    NULLIF(TRIM(candidateNameFirst), '') AS beneficiary_name_first,
+    NULLIF(TRIM(candidateNameLast), '') AS beneficiary_name_last,
+    NULLIF(TRIM(candidateNameSuffixCd), '') AS beneficiary_name_suffix,
+    NULLIF(TRIM(candidateNameShort), '') AS beneficiary_name_short,
+    CASE WHEN UPPER(TRIM(candidatePersentTypeCd)) = 'ENTITY'
+      THEN NULLIF(TRIM(candidateNameOrganization), '')
+      ELSE NULLIF(CONCAT_WS(' ', NULLIF(TRIM(candidateNamePrefixCd), ''),
+        NULLIF(TRIM(candidateNameFirst), ''), NULLIF(TRIM(candidateNameLast), ''),
+        NULLIF(TRIM(candidateNameSuffixCd), '')), '')
+    END AS beneficiary_name,
+    COALESCE(NULLIF(TRIM(candidateSeekOfficeCd), ''), NULLIF(TRIM(candidateHoldOfficeCd), '')) AS office,
+    COALESCE(NULLIF(TRIM(candidateSeekOfficeDistrict), ''), NULLIF(TRIM(candidateHoldOfficeDistrict), '')) AS district,
+    NULLIF(TRIM(candidateSeekOfficeCd), '') AS office_sought,
+    NULLIF(TRIM(candidateSeekOfficeDistrict), '') AS district_sought,
+    NULLIF(TRIM(candidateHoldOfficeCd), '') AS office_held,
+    NULLIF(TRIM(candidateHoldOfficeDistrict), '') AS district_held,
+    TRY_CAST(NULLIF(TRIM(expendDt), '') AS INTEGER) AS date,
+    TRY_CAST(NULLIF(TRIM(expendAmount), '') AS DOUBLE) AS amount,
+    NULLIF(TRIM(expendDescr), '') AS description,
+    NULLIF(TRIM(expendCatCd), '') AS category_code,
+    NULLIF(TRIM(expendCatDescr), '') AS category,
+    NULLIF(TRIM(politicalExpendCd), '') AS political_expenditure_flag
+  FROM read_csv_auto('csv_source/cand.csv', header=true, all_varchar=true) AS cand
+  WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
+    -- cand.csv also contains links from the separate special pre-election
+    -- store. Those reports are intentionally outside the regular published
+    -- transaction/report set because TEC says they are re-reported later.
+    AND EXISTS (
+      SELECT 1
+      FROM read_csv_auto('csv_source/cover.csv', header=true, all_varchar=true) c
+      WHERE TRIM(c.reportInfoIdent) = TRIM(cand.reportInfoIdent)
+        AND COALESCE(NULLIF(TRIM(c.infoOnlyFlag), ''), 'N') <> 'Y'
+    )
+  ORDER BY filer_id, date
+) TO 'data/candidate_links.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+
+-- === ACTIVE REPORTS ===
+COPY (
+  SELECT
+    NULLIF(TRIM(filerIdent), '') AS filer_id,
+    NULLIF(TRIM(filerName), '') AS filer_name,
+    NULLIF(TRIM(reportInfoIdent), '')::BIGINT AS report_id,
+    NULLIF(TRIM(formTypeCd), '') AS form_type,
+    NULLIF(TRIM(reportTypeCd1), '') AS report_type,
+    NULLIF(TRIM(reportTypeCd2), '') AS report_type_2,
+    NULLIF(TRIM(reportTypeCd3), '') AS report_type_3,
+    NULLIF(TRIM(reportTypeCd4), '') AS report_type_4,
+    NULLIF(TRIM(reportTypeCd5), '') AS report_type_5,
+    NULLIF(TRIM(reportTypeCd6), '') AS report_type_6,
+    NULLIF(TRIM(reportTypeCd7), '') AS report_type_7,
+    NULLIF(TRIM(reportTypeCd8), '') AS report_type_8,
+    NULLIF(TRIM(reportTypeCd9), '') AS report_type_9,
+    NULLIF(TRIM(reportTypeCd10), '') AS report_type_10,
+    NULLIF(TRIM(sourceCategoryCd), '') AS source_category,
+    TRY_CAST(NULLIF(TRIM(receivedDt), '') AS INTEGER) AS received_date,
+    TRY_CAST(NULLIF(TRIM(dueDt), '') AS INTEGER) AS due_date,
+    TRY_CAST(NULLIF(TRIM(filedDt), '') AS INTEGER) AS filed_date,
+    NULLIF(TRIM(periodStartDt), '') AS period_start,
+    NULLIF(TRIM(periodEndDt), '') AS period_end,
+    TRY_CAST(NULLIF(TRIM(totalContribAmount), '') AS DOUBLE) AS total_contributions,
+    TRY_CAST(NULLIF(TRIM(totalExpendAmount), '') AS DOUBLE) AS total_expenditures,
+    TRY_CAST(NULLIF(TRIM(loanBalanceAmount), '') AS DOUBLE) AS loan_balance,
+    TRY_CAST(NULLIF(TRIM(contribsMaintainedAmount), '') AS DOUBLE) AS cash_on_hand,
+    NULLIF(TRIM(noActivityFlag), '') AS no_activity_flag,
+    NULLIF(TRIM(politicalPartyCd), '') AS political_party,
+    NULLIF(TRIM(politicalDivisionCd), '') AS political_division,
+    NULLIF(TRIM(politicalPartyCountyCd), '') AS political_party_county,
+    NULLIF(TRIM(timelyCorrectionFlag), '') AS timely_correction_flag,
+    NULLIF(TRIM(semiannualCheckboxFlag), '') AS semiannual_flag,
+    NULLIF(TRIM(electionTypeCd), '') AS election_type,
+    TRY_CAST(NULLIF(TRIM(electionDt), '') AS INTEGER) AS election_date,
+    NULLIF(TRIM(filerTypeCd), '') AS filer_type,
+    NULLIF(TRIM(filerNameOrganization), '') AS filer_name_organization,
+    NULLIF(TRIM(filerNamePrefixCd), '') AS filer_name_prefix,
+    NULLIF(TRIM(filerNameFirst), '') AS filer_name_first,
+    NULLIF(TRIM(filerNameLast), '') AS filer_name_last,
+    NULLIF(TRIM(filerNameSuffixCd), '') AS filer_name_suffix,
+    NULLIF(TRIM(filerNameShort), '') AS filer_name_short,
+    NULLIF(TRIM(filerStreetAddr1), '') AS filer_street_addr1,
+    NULLIF(TRIM(filerStreetAddr2), '') AS filer_street_addr2,
+    NULLIF(TRIM(filerStreetCity), '') AS filer_city,
+    NULLIF(TRIM(filerStreetStateCd), '') AS filer_state,
+    NULLIF(TRIM(filerStreetCountryCd), '') AS filer_country,
+    NULLIF(TRIM(filerStreetPostalCode), '') AS filer_postal_code,
+    CASE WHEN regexp_matches(TRIM(filerStreetPostalCode), '^[0-9]{5}([ -][0-9]{4})?$')
+      THEN SUBSTR(TRIM(filerStreetPostalCode), 1, 5) END AS filer_zip5,
+    NULLIF(TRIM(filerStreetRegion), '') AS filer_region
   FROM read_csv_auto('csv_source/cover.csv', header=true, all_varchar=true)
-  WHERE COALESCE(infoOnlyFlag, 'N') != 'Y'
-) TO 'data/reports.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
+  WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
+  ORDER BY report_id
+) TO 'data/reports.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
