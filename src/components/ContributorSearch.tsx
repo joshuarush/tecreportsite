@@ -76,6 +76,7 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
   const [results, setResults] = useState<Contribution[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [initialized, setInitialized] = useState(false);
   const [sortState, setSortState] = useState<SortState | null>(null);
 
@@ -92,6 +93,7 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
 
   const performSearch = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const searchFilters: SearchFilters = {
         query: query || undefined,
@@ -110,7 +112,9 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
       setResults(result.data);
       setTotalCount(result.totalCount);
     } catch (error) {
+      const message = error instanceof Error ? error.message : 'Contributor search failed';
       console.error('Search error:', error);
+      setError(message);
     } finally {
       setLoading(false);
     }
@@ -176,6 +180,13 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
         showContributorFilters={true}
       />
 
+      {error && (
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-red-700">
+          <div><strong>Search failed:</strong> {error}</div>
+          <button type="button" onClick={performSearch} disabled={loading} className="mt-2 font-medium underline">Retry</button>
+        </div>
+      )}
+
       {/* Results Table */}
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
         <DataTable
@@ -185,7 +196,7 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
           sortState={sortState}
           onSort={handleSort}
           onExportCSV={handleExportCSV}
-          rowKey={(row) => row.contribution_id || row.id || String(Math.random())}
+          rowKey={(row) => row.contribution_id || row.id || `${row.filer_id}-${row.date}-${row.amount}-${row.contributor_name}`}
           totalCount={totalCount}
           emptyMessage="No contributions found. Try adjusting your search criteria."
         />

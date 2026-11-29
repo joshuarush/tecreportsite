@@ -4,7 +4,7 @@ import DatabaseLoader from './DatabaseLoader';
 import { query as duckdbQuery, waitForInit, formatCurrency, formatDate, type Contribution, type Expenditure } from '../lib/duckdb';
 import { loadTexasGeo, getCitiesInCounty, getCitiesInRegion, type TexasGeoData } from '../lib/texas-geo';
 
-type TransactionType = 'contributions' | 'expenditures' | 'both';
+type TransactionType = 'contributions' | 'expenditures';
 
 interface AdvancedFilters {
   transactionType: TransactionType;
@@ -250,7 +250,12 @@ const EXPENDITURE_COLUMNS: Column<Expenditure>[] = [
     header: 'Payee',
     render: (row) => (
       <div>
-        <div className="font-medium text-slate-900 text-sm">{row.payee_name || 'Unknown'}</div>
+        <a
+          href={`/search/payees?q=${encodeURIComponent(row.payee_name || '')}${row.payee_city ? `&city=${encodeURIComponent(row.payee_city)}` : ''}`}
+          className="font-medium text-texas-blue hover:text-blue-700 text-sm block"
+        >
+          {row.payee_name || 'Unknown'}
+        </a>
         {row.description && <div className="text-xs text-slate-500 truncate max-w-xs">{row.description}</div>}
       </div>
     ),
@@ -319,8 +324,9 @@ export default function AdvancedSearch() {
   const [aggregatedResults, setAggregatedResults] = useState<AggregatedDonor[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
-  const [autoSearch, setAutoSearch] = useState(false);
+  const [urlSearchPending, setUrlSearchPending] = useState(false);
   const [sortState, setSortState] = useState<SortState | null>(null);
   const [expandedSections, setExpandedSections] = useState({
     transaction: true,
@@ -349,34 +355,34 @@ export default function AdvancedSearch() {
     let needsAggregation = false;
     let needsFiler = false;
 
-    if (params.get('party')) { newFilters.party = params.get('party')!; hasParams = true; needsFiler = true; }
-    if (params.get('contributorType')) { newFilters.contributorType = params.get('contributorType')!; hasParams = true; }
-    if (params.get('amountMin')) { newFilters.amountMin = params.get('amountMin')!; hasParams = true; }
-    if (params.get('amountMax')) { newFilters.amountMax = params.get('amountMax')!; hasParams = true; }
-    if (params.get('groupByDonor') === 'true') { newFilters.groupByDonor = true; hasParams = true; needsAggregation = true; }
-    if (params.get('minContributions')) { newFilters.minContributions = params.get('minContributions')!; hasParams = true; needsAggregation = true; }
-    if (params.get('minTotalAmount')) { newFilters.minTotalAmount = params.get('minTotalAmount')!; hasParams = true; needsAggregation = true; }
-    if (params.get('filerType')) { newFilters.filerType = params.get('filerType')!; hasParams = true; needsFiler = true; }
-    if (params.get('name')) { newFilters.name = params.get('name')!; hasParams = true; }
+    const filterKeys: (keyof AdvancedFilters)[] = [
+      'transactionType', 'name', 'nameSearchType', 'searchRecipient', 'amountMin', 'amountMax',
+      'dateFrom', 'dateTo', 'city', 'state', 'zipCode', 'county', 'region', 'employer', 'occupation',
+      'contributorType', 'filerName', 'filerType', 'officeType', 'party', 'district',
+      'expenditureCategory', 'payeeName', 'groupByDonor', 'minContributions', 'minTotalAmount',
+    ];
+    for (const key of filterKeys) {
+      const value = params.get(key);
+      if (value === null) continue;
+      if (key === 'transactionType' && value !== 'contributions' && value !== 'expenditures') continue;
+      if (key === 'searchRecipient' || key === 'groupByDonor') {
+        if (key === 'searchRecipient') newFilters.searchRecipient = value === 'true';
+        if (key === 'groupByDonor') newFilters.groupByDonor = value === 'true';
+      } else {
+        (newFilters[key] as AdvancedFilters[typeof key]) = value;
+      }
+      hasParams = true;
+    }
+    needsAggregation = newFilters.groupByDonor || Boolean(newFilters.minContributions || newFilters.minTotalAmount);
+    needsFiler = Boolean(newFilters.party || newFilters.filerType || newFilters.officeType || newFilters.filerName);
 
     if (hasParams) {
       setFilters(newFilters);
       if (needsAggregation) setExpandedSections(prev => ({ ...prev, aggregation: true }));
       if (needsFiler) setExpandedSections(prev => ({ ...prev, filer: true }));
-      setAutoSearch(true);
+      setUrlSearchPending(true);
     }
   }, []);
-
-  useEffect(() => {
-    if (autoSearch) {
-      setAutoSearch(false);
-      const timer = setTimeout(() => {
-        setHasSearched(true);
-        setLoading(true);
-      }, 100);
-      return () => clearTimeout(timer);
-    }
-  }, [autoSearch]);
 
   const toggleSection = (section: keyof typeof expandedSections) => {
     setExpandedSections((prev) => ({ ...prev, [section]: !prev[section] }));
@@ -393,7 +399,19 @@ export default function AdvancedSearch() {
     setTotalCount(0);
     setHasSearched(false);
     setSortState(null);
+    setError(null);
+    if (typeof window !== 'undefined') window.history.replaceState(null, '', window.location.pathname);
   };
+
+  const syncUrl = useCallback((nextFilters: AdvancedFilters) => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(nextFilters)) {
+      if (value !== '' && value !== false) params.set(key, String(value));
+    }
+    const queryString = params.toString();
+    window.history.replaceState(null, '', `${window.location.pathname}${queryString ? `?${queryString}` : ''}`);
+  }, []);
 
   const escapeSql = (str: string): string => str.replace(/'/g, "''");
   const dateToInt = (dateStr: string): number => parseInt(dateStr.replace(/-/g, ''), 10);
@@ -401,6 +419,7 @@ export default function AdvancedSearch() {
 
   const performSearch = useCallback(async () => {
     setLoading(true);
+    setError(null);
     setHasSearched(true);
 
     try {
@@ -408,7 +427,7 @@ export default function AdvancedSearch() {
 
       const { transactionType } = filters;
 
-      if (transactionType === 'contributions' || transactionType === 'both') {
+      if (transactionType === 'contributions') {
         const conditions: string[] = [];
         const needsJoin = filters.party || filters.filerType || filters.officeType;
         const colPrefix = needsJoin ? 'c.' : '';
@@ -454,15 +473,22 @@ export default function AdvancedSearch() {
         if (filters.groupByDonor) {
           const havingConditions: string[] = [];
           if (filters.minContributions) havingConditions.push(`COUNT(*) > ${parseInt(filters.minContributions, 10)}`);
-          if (filters.minTotalAmount) havingConditions.push(`SUM(${colPrefix}amount) >= ${parseFloat(filters.minTotalAmount)}`);
+          if (filters.minTotalAmount) havingConditions.push(`SUM(amount) >= ${parseFloat(filters.minTotalAmount)}`);
           const havingClause = havingConditions.length > 0 ? `HAVING ${havingConditions.join(' AND ')}` : '';
 
           const countResult = await duckdbQuery<{ count: number }>(`
-            SELECT COUNT(*) as count FROM (
-              SELECT ${colPrefix}contributor_name
+            WITH normalized AS (
+              SELECT
+                ${colPrefix}contributor_name AS contributor_name,
+                ${colPrefix}amount AS amount,
+                ${colPrefix}date AS date,
+                UPPER(TRIM(regexp_replace(COALESCE(${colPrefix}contributor_name, 'Unknown'), '\\s+', ' ', 'g'))) AS donor_key
               FROM ${fromClause}
               ${whereClause}
-              GROUP BY ${colPrefix}contributor_name
+            )
+            SELECT COUNT(*) as count FROM (
+              SELECT donor_key FROM normalized
+              GROUP BY donor_key
               ${havingClause}
             ) subquery
           `);
@@ -476,17 +502,42 @@ export default function AdvancedSearch() {
           }
 
           const data = await duckdbQuery<AggregatedDonor>(`
-            SELECT
-              ${colPrefix}contributor_name,
-              COUNT(*) as num_contributions,
-              SUM(${colPrefix}amount) as total_amount,
-              AVG(${colPrefix}amount) as avg_amount,
-              MIN(${colPrefix}date) as first_date,
-              MAX(${colPrefix}date) as last_date
-            FROM ${fromClause}
-            ${whereClause}
-            GROUP BY ${colPrefix}contributor_name
-            ${havingClause}
+            WITH normalized AS (
+              SELECT
+                ${colPrefix}contributor_name AS contributor_name,
+                ${colPrefix}amount AS amount,
+                ${colPrefix}date AS date,
+                UPPER(TRIM(regexp_replace(COALESCE(${colPrefix}contributor_name, 'Unknown'), '\\s+', ' ', 'g'))) AS donor_key
+              FROM ${fromClause}
+              ${whereClause}
+            ), representatives AS (
+              SELECT donor_key, contributor_name,
+                ROW_NUMBER() OVER (
+                  PARTITION BY donor_key
+                  ORDER BY COUNT(*) DESC, contributor_name ASC
+                ) AS representative_rank
+              FROM normalized
+              GROUP BY donor_key, contributor_name
+            ), aggregated AS (
+              SELECT donor_key,
+                COUNT(*) as num_contributions,
+                SUM(amount) as total_amount,
+                AVG(amount) as avg_amount,
+                MIN(date) as first_date,
+                MAX(date) as last_date
+              FROM normalized
+              GROUP BY donor_key
+              ${havingClause}
+            )
+            SELECT representatives.contributor_name,
+              aggregated.num_contributions,
+              aggregated.total_amount,
+              aggregated.avg_amount,
+              aggregated.first_date,
+              aggregated.last_date
+            FROM aggregated
+            JOIN representatives ON representatives.donor_key = aggregated.donor_key
+              AND representatives.representative_rank = 1
             ${orderBy}
             LIMIT ${RESULT_CAP}
           `);
@@ -588,12 +639,14 @@ export default function AdvancedSearch() {
       }
     } catch (error) {
       console.error('Search error:', error);
+      setError(error instanceof Error ? error.message : 'Advanced search failed');
     } finally {
       setLoading(false);
     }
   }, [filters, sortState]);
 
   const handleSearch = () => {
+    syncUrl(filters);
     performSearch();
   };
 
@@ -604,12 +657,11 @@ export default function AdvancedSearch() {
     }
   }, [sortState]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Auto-search from URL params
   useEffect(() => {
-    if (autoSearch && hasSearched) {
-      performSearch();
-    }
-  }, [autoSearch, hasSearched, performSearch]);
+    if (!urlSearchPending) return;
+    setUrlSearchPending(false);
+    performSearch();
+  }, [urlSearchPending, performSearch]);
 
   const handleSort = useCallback((sort: SortState) => {
     setSortState(sort);
@@ -942,6 +994,12 @@ export default function AdvancedSearch() {
         {/* Results Table */}
         {hasSearched && (
           <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            {error && (
+              <div role="alert" className="border-b border-red-200 bg-red-50 p-4 text-red-700">
+                <div><strong>Search failed:</strong> {error}</div>
+                <button type="button" onClick={performSearch} disabled={loading} className="mt-2 font-medium underline">Retry</button>
+              </div>
+            )}
             {filters.groupByDonor && filters.transactionType === 'contributions' ? (
               <DataTable
                 columns={AGGREGATED_COLUMNS}
@@ -950,7 +1008,7 @@ export default function AdvancedSearch() {
                 sortState={sortState}
                 onSort={handleSort}
                 onExportCSV={handleExportCSV}
-                rowKey={(row) => row.contributor_name || String(Math.random())}
+                rowKey={(row) => `${row.contributor_name}-${row.first_date}-${row.total_amount}`}
                 totalCount={totalCount}
                 resultCap={RESULT_CAP}
                 emptyMessage="No donors found matching your criteria. Try adjusting your filters."
@@ -963,7 +1021,7 @@ export default function AdvancedSearch() {
                 sortState={sortState}
                 onSort={handleSort}
                 onExportCSV={handleExportCSV}
-                rowKey={(row) => (row as Expenditure).expenditure_id || String(Math.random())}
+                rowKey={(row) => (row as Expenditure).expenditure_id || `${row.filer_id}-${row.date}-${row.amount}-${(row as Expenditure).payee_name}`}
                 totalCount={totalCount}
                 resultCap={RESULT_CAP}
                 emptyMessage="No expenditures found matching your criteria. Try adjusting your filters."
@@ -976,7 +1034,7 @@ export default function AdvancedSearch() {
                 sortState={sortState}
                 onSort={handleSort}
                 onExportCSV={handleExportCSV}
-                rowKey={(row) => (row as Contribution).contribution_id || String(Math.random())}
+                rowKey={(row) => (row as Contribution).contribution_id || `${row.filer_id}-${row.date}-${row.amount}-${(row as Contribution).contributor_name}`}
                 totalCount={totalCount}
                 resultCap={RESULT_CAP}
                 emptyMessage="No contributions found matching your criteria. Try adjusting your filters."

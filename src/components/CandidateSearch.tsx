@@ -73,10 +73,12 @@ export default function CandidateSearch({ initialQuery = '' }: CandidateSearchPr
   const [results, setResults] = useState<Filer[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [sortState, setSortState] = useState<SortState | null>(null);
 
   const performSearch = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const searchFilters: SearchFilters = {
         query: query || undefined,
@@ -93,7 +95,9 @@ export default function CandidateSearch({ initialQuery = '' }: CandidateSearchPr
       setResults(result.data);
       setTotalCount(result.totalCount);
     } catch (error) {
+      const message = error instanceof Error ? error.message : 'Candidate search failed';
       console.error('Search error:', error);
+      setError(message);
     } finally {
       setLoading(false);
     }
@@ -168,6 +172,13 @@ export default function CandidateSearch({ initialQuery = '' }: CandidateSearchPr
         showContributorFilters={false}
         showCandidateFilters={true}
       />
+
+      {error && (
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-red-700">
+          <div><strong>Search failed:</strong> {error}</div>
+          <button type="button" onClick={performSearch} disabled={loading} className="mt-2 font-medium underline">Retry</button>
+        </div>
+      )}
 
       {/* Results Table */}
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">

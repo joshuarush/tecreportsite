@@ -804,14 +804,28 @@ export async function getTopDonors(
   await initDuckDB();
 
   const results = await query<{ name: string; total: number; count: number }>(`
-    SELECT
-      COALESCE(contributor_name, 'Unknown') as name,
-      SUM(amount) as total,
-      COUNT(*) as count
-    FROM contributions
-    WHERE filer_id = '${escapeSql(filerId)}'
-    GROUP BY contributor_name
-    ORDER BY total DESC
+    WITH normalized AS (
+      SELECT
+        COALESCE(contributor_name, 'Unknown') AS name,
+        amount,
+        UPPER(TRIM(regexp_replace(COALESCE(contributor_name, 'Unknown'), '\\s+', ' ', 'g'))) AS donor_key
+      FROM contributions
+      WHERE filer_id = '${escapeSql(filerId)}'
+    ), representatives AS (
+      SELECT donor_key, name,
+        ROW_NUMBER() OVER (PARTITION BY donor_key ORDER BY COUNT(*) DESC, name ASC) AS representative_rank
+      FROM normalized
+      GROUP BY donor_key, name
+    ), aggregated AS (
+      SELECT donor_key, SUM(amount) AS total, COUNT(*) AS count
+      FROM normalized
+      GROUP BY donor_key
+    )
+    SELECT representatives.name, aggregated.total, aggregated.count
+    FROM aggregated
+    JOIN representatives ON representatives.donor_key = aggregated.donor_key
+      AND representatives.representative_rank = 1
+    ORDER BY aggregated.total DESC
     LIMIT ${limit}
   `);
 
@@ -1023,14 +1037,28 @@ export async function getTopDonorsFiltered(
   if (dateTo) conditions.push(`date <= ${dateToInt(dateTo)}`);
 
   const results = await query<{ name: string; total: number; count: number }>(`
-    SELECT
-      COALESCE(contributor_name, 'Unknown') as name,
-      SUM(amount) as total,
-      COUNT(*) as count
-    FROM contributions
-    WHERE ${conditions.join(' AND ')}
-    GROUP BY contributor_name
-    ORDER BY total DESC
+    WITH normalized AS (
+      SELECT
+        COALESCE(contributor_name, 'Unknown') AS name,
+        amount,
+        UPPER(TRIM(regexp_replace(COALESCE(contributor_name, 'Unknown'), '\\s+', ' ', 'g'))) AS donor_key
+      FROM contributions
+      WHERE ${conditions.join(' AND ')}
+    ), representatives AS (
+      SELECT donor_key, name,
+        ROW_NUMBER() OVER (PARTITION BY donor_key ORDER BY COUNT(*) DESC, name ASC) AS representative_rank
+      FROM normalized
+      GROUP BY donor_key, name
+    ), aggregated AS (
+      SELECT donor_key, SUM(amount) AS total, COUNT(*) AS count
+      FROM normalized
+      GROUP BY donor_key
+    )
+    SELECT representatives.name, aggregated.total, aggregated.count
+    FROM aggregated
+    JOIN representatives ON representatives.donor_key = aggregated.donor_key
+      AND representatives.representative_rank = 1
+    ORDER BY aggregated.total DESC
     LIMIT ${limit}
   `);
 

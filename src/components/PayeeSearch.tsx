@@ -45,6 +45,7 @@ export default function PayeeSearch({ initialQuery = '' }: PayeeSearchProps) {
   const [results, setResults] = useState<Expenditure[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [initialized, setInitialized] = useState(false);
   const [sortState, setSortState] = useState<SortState | null>(null);
 
@@ -65,6 +66,7 @@ export default function PayeeSearch({ initialQuery = '' }: PayeeSearchProps) {
 
   const performSearch = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const searchFilters: SearchFilters = {
         query: query || undefined,
@@ -86,7 +88,9 @@ export default function PayeeSearch({ initialQuery = '' }: PayeeSearchProps) {
       setResults(result.data);
       setTotalCount(result.totalCount);
     } catch (error) {
+      const message = error instanceof Error ? error.message : 'Payee search failed';
       console.error('Payee search error:', error);
+      setError(message);
     } finally {
       setLoading(false);
     }
@@ -209,6 +213,13 @@ export default function PayeeSearch({ initialQuery = '' }: PayeeSearchProps) {
           </div>
         </div>
 
+        {error && (
+          <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-red-700">
+            <div><strong>Search failed:</strong> {error}</div>
+            <button type="button" onClick={performSearch} disabled={loading} className="mt-2 font-medium underline">Retry</button>
+          </div>
+        )}
+
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <DataTable
             columns={EXPENDITURE_COLUMNS}
@@ -217,7 +228,7 @@ export default function PayeeSearch({ initialQuery = '' }: PayeeSearchProps) {
             sortState={sortState}
             onSort={handleSort}
             onExportCSV={handleExportCSV}
-            rowKey={(row) => row.expenditure_id || row.id || String(Math.random())}
+            rowKey={(row) => row.expenditure_id || row.id || `${row.filer_id}-${row.date}-${row.amount}-${row.payee_name}`}
             totalCount={totalCount}
             emptyMessage="No expenditures found. Try adjusting your search criteria."
           />
