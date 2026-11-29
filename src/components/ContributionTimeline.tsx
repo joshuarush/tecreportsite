@@ -50,7 +50,7 @@ export default function ContributionTimeline({ data, title = 'Fundraising Timeli
                 return [formatCurrency(Number(value) || 0), labels[name as string] || name];
               }}
               labelFormatter={(label) => {
-                const d = new Date(label);
+                const d = new Date(String(label));
                 return d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
               }}
               contentStyle={{

@@ -568,7 +568,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
             sortState={activeSortState}
             onSort={handleSort}
             onExportCSV={handleExportCSV}
-            rowKey={(row: any) => row.transaction_type ? `${row.transaction_type}-${row.id}` : row.contribution_id || row.expenditure_id || row.id || String(Math.random())}
+            rowKey={(row: any) => row.transaction_type ? `${row.transaction_type}-${row.id}` : row.contribution_id || row.expenditure_id || row.id || `${row.date}-${row.amount}-${row.name}`}
             totalCount={activeTotal}
             emptyMessage={activeEmptyMessage}
           />
