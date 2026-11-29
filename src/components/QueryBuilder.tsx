@@ -2,100 +2,17 @@ import { useState, useCallback, useMemo, useEffect } from 'react';
 import { query as duckdbQuery, formatCurrency, formatDate, waitForInit } from '../lib/duckdb';
 import DatabaseLoader from './DatabaseLoader';
 import DataTable, { type SortState, type Column } from './DataTable';
-
-// Query condition types
-type Operator = 'equals' | 'not_equals' | 'contains' | 'not_contains' | 'starts_with' | 'ends_with' |
-  'greater_than' | 'less_than' | 'between' | 'in_list' | 'is_empty' | 'is_not_empty' | 'regex';
-
-type LogicalOperator = 'AND' | 'OR';
-
-interface Condition {
-  id: string;
-  field: string;
-  operator: Operator;
-  value: string;
-  value2?: string; // For "between" operator
-}
-
-interface ConditionGroup {
-  id: string;
-  logicalOperator: LogicalOperator;
-  conditions: (Condition | ConditionGroup)[];
-}
-
-interface AggregationConfig {
-  enabled: boolean;
-  groupBy: string[];
-  metrics: ('sum' | 'count' | 'avg' | 'min' | 'max')[];
-  sortBy: string;
-  sortDir: 'asc' | 'desc';
-}
-
-type DataSource = 'contributions' | 'expenditures' | 'filers' | 'reports';
-
-const FIELDS: Record<DataSource, { value: string; label: string; type: 'text' | 'number' | 'date' }[]> = {
-  contributions: [
-    { value: 'contributor_name', label: 'Contributor Name', type: 'text' },
-    { value: 'filer_name', label: 'Recipient (Filer)', type: 'text' },
-    { value: 'filer_id', label: 'Filer ID', type: 'text' },
-    { value: 'amount', label: 'Amount', type: 'number' },
-    { value: 'date', label: 'Contribution Date', type: 'date' },
-    { value: 'contributor_type', label: 'Contributor Type', type: 'text' },
-    { value: 'contributor_city', label: 'Contributor City', type: 'text' },
-    { value: 'contributor_state', label: 'Contributor State', type: 'text' },
-    { value: 'contributor_zip', label: 'Contributor Zip', type: 'text' },
-    { value: 'contributor_employer', label: 'Employer', type: 'text' },
-    { value: 'contributor_occupation', label: 'Occupation', type: 'text' },
-    { value: 'description', label: 'Description', type: 'text' },
-    { value: 'contribution_type', label: 'Contribution Type', type: 'text' },
-    { value: 'in_kind_description', label: 'In-Kind Description', type: 'text' },
-    { value: 'received_date', label: 'Report Filed Date', type: 'date' },
-  ],
-  expenditures: [
-    { value: 'payee_name', label: 'Payee Name', type: 'text' },
-    { value: 'filer_name', label: 'Payer (Filer)', type: 'text' },
-    { value: 'filer_id', label: 'Filer ID', type: 'text' },
-    { value: 'amount', label: 'Amount', type: 'number' },
-    { value: 'date', label: 'Expenditure Date', type: 'date' },
-    { value: 'category', label: 'Category', type: 'text' },
-    { value: 'expenditure_type', label: 'Expenditure Type', type: 'text' },
-    { value: 'payee_city', label: 'Payee City', type: 'text' },
-    { value: 'payee_state', label: 'Payee State', type: 'text' },
-    { value: 'payee_zip', label: 'Payee Zip', type: 'text' },
-    { value: 'description', label: 'Description', type: 'text' },
-    { value: 'reimbursement_expected', label: 'Reimbursement Expected', type: 'text' },
-    { value: 'received_date', label: 'Report Filed Date', type: 'date' },
-  ],
-  filers: [
-    { value: 'name', label: 'Filer Name', type: 'text' },
-    { value: 'id', label: 'Filer ID', type: 'text' },
-    { value: 'type', label: 'Filer Type', type: 'text' },
-    { value: 'party', label: 'Party', type: 'text' },
-    { value: 'office_held', label: 'Office Held', type: 'text' },
-    { value: 'office_sought', label: 'Office Sought', type: 'text' },
-    { value: 'district_held', label: 'District Held', type: 'text' },
-    { value: 'district_sought', label: 'District Sought', type: 'text' },
-    { value: 'office_district', label: 'Office/District', type: 'text' },
-    { value: 'status', label: 'Status', type: 'text' },
-    { value: 'city', label: 'City', type: 'text' },
-    { value: 'state', label: 'State', type: 'text' },
-    { value: 'effective_start', label: 'Effective Start', type: 'date' },
-    { value: 'effective_stop', label: 'Effective Stop', type: 'date' },
-  ],
-  reports: [
-    { value: 'filer_name', label: 'Filer Name', type: 'text' },
-    { value: 'filer_id', label: 'Filer ID', type: 'text' },
-    { value: 'report_type', label: 'Report Type', type: 'text' },
-    { value: 'period_start', label: 'Period Start', type: 'date' },
-    { value: 'period_end', label: 'Period End', type: 'date' },
-    { value: 'filed_date', label: 'Filed Date', type: 'date' },
-    { value: 'total_contributions', label: 'Total Contributions', type: 'number' },
-    { value: 'total_expenditures', label: 'Total Expenditures', type: 'number' },
-    { value: 'cash_on_hand', label: 'Cash on Hand', type: 'number' },
-    { value: 'loans_outstanding', label: 'Loans Outstanding', type: 'number' },
-    { value: 'beginning_balance', label: 'Beginning Balance', type: 'number' },
-  ],
-};
+import {
+  FIELDS,
+  buildQuerySql,
+  type AggregationSpec,
+  type Condition,
+  type ConditionGroup,
+  type DataSource,
+  type LogicalOperator,
+  type Operator,
+  clampLimit,
+} from '../lib/query-builder-sql';
 
 const OPERATORS: { value: Operator; label: string; types: ('text' | 'number' | 'date')[] }[] = [
   { value: 'equals', label: 'equals', types: ['text', 'number', 'date'] },
@@ -115,7 +32,6 @@ const OPERATORS: { value: Operator; label: string; types: ('text' | 'number' | '
 
 const generateId = () => Math.random().toString(36).substring(2, 11);
 
-// Default fields for each data source
 const DEFAULT_FIELDS: Record<DataSource, string> = {
   contributions: 'contributor_name',
   expenditures: 'payee_name',
@@ -123,13 +39,7 @@ const DEFAULT_FIELDS: Record<DataSource, string> = {
   reports: 'filer_name',
 };
 
-// Default sort columns for each data source
-const DEFAULT_ORDER_BY: Record<DataSource, string> = {
-  contributions: 'date DESC',
-  expenditures: 'date DESC',
-  filers: 'name ASC',
-  reports: 'period_end DESC',
-};
+type AggregationConfig = AggregationSpec;
 
 const createCondition = (dataSource: DataSource = 'contributions'): Condition => ({
   id: generateId(),
@@ -160,7 +70,6 @@ export default function QueryBuilder() {
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [queryPreview, setQueryPreview] = useState('');
   const [executionTime, setExecutionTime] = useState<number | null>(null);
   const [sortState, setSortState] = useState<SortState | null>(null);
 
@@ -294,71 +203,6 @@ export default function QueryBuilder() {
     return query;
   }, [dataSource, rootGroup, aggregation, limit, fields]);
 
-  // Escape SQL string
-  const escapeSql = (str: string): string => str.replace(/'/g, "''");
-
-  // Build SQL condition from a single condition
-  const buildSqlCondition = (cond: Condition): string => {
-    const { field, operator, value, value2 } = cond;
-    const escapedValue = escapeSql(value);
-    const escapedValue2 = value2 ? escapeSql(value2) : '';
-
-    switch (operator) {
-      case 'equals':
-        return `${field} = '${escapedValue}'`;
-      case 'not_equals':
-        return `${field} != '${escapedValue}'`;
-      case 'contains':
-        return `contains(lower(${field}), lower('${escapedValue}'))`;
-      case 'not_contains':
-        return `NOT contains(lower(${field}), lower('${escapedValue}'))`;
-      case 'starts_with':
-        return `${field} ILIKE '${escapedValue}%'`;
-      case 'ends_with':
-        return `${field} ILIKE '%${escapedValue}'`;
-      case 'greater_than':
-        return `${field} > '${escapedValue}'`;
-      case 'less_than':
-        return `${field} < '${escapedValue}'`;
-      case 'between':
-        return `${field} BETWEEN '${escapedValue}' AND '${escapedValue2}'`;
-      case 'in_list':
-        const items = value.split(',').map(v => `'${escapeSql(v.trim())}'`).join(', ');
-        return `${field} IN (${items})`;
-      case 'is_empty':
-        return `${field} IS NULL`;
-      case 'is_not_empty':
-        return `${field} IS NOT NULL`;
-      case 'regex':
-        return `regexp_matches(${field}, '${escapedValue}')`;
-      default:
-        return '1=1';
-    }
-  };
-
-  // Build SQL WHERE clause from condition group (supports nested AND/OR)
-  const buildWhereClause = (group: ConditionGroup): string => {
-    const parts: string[] = [];
-
-    for (const item of group.conditions) {
-      if ('conditions' in item) {
-        // Nested group
-        const nestedClause = buildWhereClause(item);
-        if (nestedClause) {
-          parts.push(`(${nestedClause})`);
-        }
-      } else {
-        // Single condition
-        if (item.value || item.operator === 'is_empty' || item.operator === 'is_not_empty') {
-          parts.push(buildSqlCondition(item));
-        }
-      }
-    }
-
-    if (parts.length === 0) return '';
-    return parts.join(` ${group.logicalOperator} `);
-  };
-
   // Execute query
   const executeQuery = async () => {
     setLoading(true);
@@ -369,78 +213,12 @@ export default function QueryBuilder() {
       // Initialize DuckDB
       await waitForInit();
 
-      // Build WHERE clause
-      const whereClause = buildWhereClause(rootGroup);
-      const whereStr = whereClause ? `WHERE ${whereClause}` : '';
-
-      // Build and execute query
-      let sql: string;
-      let countSql: string;
-
-      if (aggregation.enabled && aggregation.groupBy.length > 0) {
-        // Aggregation query
-        const groupByFields = aggregation.groupBy.join(', ');
-        const metrics: string[] = [];
-        if (aggregation.metrics.includes('sum')) metrics.push('SUM(amount) as _sum');
-        if (aggregation.metrics.includes('count')) metrics.push('COUNT(*) as _count');
-        if (aggregation.metrics.includes('avg')) metrics.push('AVG(amount) as _avg');
-        if (aggregation.metrics.includes('min')) metrics.push('MIN(amount) as _min');
-        if (aggregation.metrics.includes('max')) metrics.push('MAX(amount) as _max');
-
-        const metricsStr = metrics.length > 0 ? `, ${metrics.join(', ')}` : '';
-
-        // Use sort state if available, otherwise fall back to aggregation config
-        let orderBy: string;
-        if (sortState) {
-          const dir = sortState.direction === 'asc' ? 'ASC' : 'DESC';
-          orderBy = `ORDER BY ${sortState.column} ${dir}`;
-        } else {
-          orderBy = `ORDER BY _${aggregation.sortBy} ${aggregation.sortDir.toUpperCase()}`;
-        }
-
-        sql = `
-          SELECT ${groupByFields}${metricsStr}
-          FROM ${dataSource}
-          ${whereStr}
-          GROUP BY ${groupByFields}
-          ${orderBy}
-          LIMIT ${limit}
-        `;
-
-        countSql = `
-          SELECT COUNT(DISTINCT (${groupByFields})) as count
-          FROM ${dataSource}
-          ${whereStr}
-        `;
-      } else {
-        // Regular query — use sort state or default
-        let orderBy: string;
-        if (sortState) {
-          const dir = sortState.direction === 'asc' ? 'ASC' : 'DESC';
-          orderBy = `ORDER BY ${sortState.column} ${dir}`;
-        } else {
-          orderBy = `ORDER BY ${DEFAULT_ORDER_BY[dataSource]}`;
-        }
-
-        sql = `
-          SELECT *
-          FROM ${dataSource}
-          ${whereStr}
-          ${orderBy}
-          LIMIT ${limit}
-        `;
-
-        countSql = `
-          SELECT COUNT(*) as count
-          FROM ${dataSource}
-          ${whereStr}
-        `;
-      }
+      const builtQuery = buildQuerySql(dataSource, rootGroup, aggregation, limit, sortState);
 
       // Execute queries
       const [data, countResult] = await Promise.all([
-        duckdbQuery(sql),
-        duckdbQuery<{ count: number }>(countSql),
+        duckdbQuery(builtQuery.sql),
+        duckdbQuery<{ count: number }>(builtQuery.countSql),
       ]);
 
       const count = Number(countResult[0]?.count || 0);
@@ -822,7 +600,10 @@ export default function QueryBuilder() {
                 inputMode="numeric"
                 pattern="[0-9]*"
                 value={limit}
-                onChange={(e) => setLimit(parseInt(e.target.value) || 100)}
+                onChange={(e) => {
+                  const parsed = Number(e.target.value);
+                  setLimit(Number.isFinite(parsed) ? clampLimit(parsed) : 1);
+                }}
                 className="w-24 px-2 py-1 border border-slate-300 rounded text-sm"
               />
               <span className="text-sm text-slate-500">(max 10,000)</span>
@@ -850,7 +631,10 @@ export default function QueryBuilder() {
 
           {error && (
             <div className="bg-red-50 text-red-700 rounded-xl p-4 border border-red-200">
-              <strong>Error:</strong> {error}
+              <div><strong>Error:</strong> {error}</div>
+              <button type="button" onClick={executeQuery} disabled={loading} className="mt-2 underline font-medium">
+                Retry
+              </button>
             </div>
           )}
 
