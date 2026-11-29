@@ -13,6 +13,14 @@ export PARTY_TAGS_PORT="${PARTY_TAGS_PORT:-8005}"
 export PARTY_TAGS_DB="${PARTY_TAGS_DB:-$BASE_DIR/party_tags.sqlite3}"
 export PARTY_TAGS_SEED="${PARTY_TAGS_SEED:-$BASE_DIR/party_tags_seed.json}"
 export PARTY_TAGS_ALLOWED_ORIGINS="${PARTY_TAGS_ALLOWED_ORIGINS:-https://tec.joshuaru.sh,http://localhost:4321,http://127.0.0.1:4321}"
+if [ -n "${PARTY_TAGS_WRITE_TOKEN_FILE:-}" ]; then
+  if [ ! -r "$PARTY_TAGS_WRITE_TOKEN_FILE" ]; then
+    echo "PARTY_TAGS_WRITE_TOKEN_FILE is not readable: $PARTY_TAGS_WRITE_TOKEN_FILE" >&2
+    exit 1
+  fi
+  PARTY_TAGS_WRITE_TOKEN="$(cat "$PARTY_TAGS_WRITE_TOKEN_FILE")"
+  export PARTY_TAGS_WRITE_TOKEN
+fi
 
 mkdir -p "$LOG_DIR"
 

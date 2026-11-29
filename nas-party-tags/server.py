@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import hmac
 import os
 import re
 import sqlite3
@@ -10,6 +11,7 @@ from urllib.parse import unquote, urlparse
 
 VALID_PARTIES = {"REPUBLICAN", "DEMOCRAT", "LIBERTARIAN", "GREEN", "INDEPENDENT"}
 FILER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+MAX_WRITE_BODY_BYTES = 1_048_576
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("PARTY_TAGS_DB", BASE_DIR / "party_tags.sqlite3"))
@@ -99,7 +101,7 @@ class PartyTagsHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type,Accept")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type,Accept,Authorization")
         self.send_header("Access-Control-Max-Age", "86400")
         super().end_headers()
 
@@ -161,8 +163,14 @@ class PartyTagsHandler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "Not found"})
             return
 
+        if not self.authorize_write():
+            return
+
         try:
             length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > MAX_WRITE_BODY_BYTES:
+                self.send_json(413, {"error": "Request body is too large"})
+                return
             payload = json.loads(self.rfile.read(length) or b"{}")
         except (ValueError, json.JSONDecodeError):
             self.send_json(400, {"error": "Invalid JSON body"})
@@ -202,6 +210,24 @@ class PartyTagsHandler(BaseHTTPRequestHandler):
             return
 
         self.send_json(201, {"tag": tag})
+
+    def authorize_write(self) -> bool:
+        configured_token = os.environ.get("PARTY_TAGS_WRITE_TOKEN", "")
+        if not configured_token:
+            self.send_json(503, {"error": "Party tag writes are disabled: PARTY_TAGS_WRITE_TOKEN is not configured"})
+            return False
+
+        authorization = self.headers.get("Authorization", "")
+        scheme, separator, provided_token = authorization.partition(" ")
+        if (
+            not separator
+            or scheme.lower() != "bearer"
+            or not provided_token
+            or not hmac.compare_digest(provided_token, configured_token)
+        ):
+            self.send_json(401, {"error": "Authorization required for party tag writes"})
+            return False
+        return True
 
     def log_message(self, format: str, *args: object) -> None:
         print(f"{self.log_date_time_string()} {self.address_string()} {format % args}", flush=True)
