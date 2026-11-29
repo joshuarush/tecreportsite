@@ -110,6 +110,19 @@ EXPECTED_COLUMNS = {
         "office_held", "district_held", "date", "amount", "description", "category_code",
         "category", "political_expenditure_flag",
     ],
+    "contributor_index.parquet": [
+        "normalized_name", "source_names", "middle_initial", "contributor_zip5",
+        "contributor_city", "contributor_state", "contributor_type", "gift_count",
+        "total_amount", "first_date", "last_date",
+    ],
+    "payee_index.parquet": [
+        "normalized_name", "source_names", "payee_zip5", "payee_city", "payee_state",
+        "payee_type", "gift_count", "total_amount", "first_date", "last_date",
+    ],
+    "identity_links.parquet": [
+        "link_type", "source_name", "source_city", "source_state", "target_name",
+        "target_city", "target_state", "target_filer_id", "target_payee_key",
+    ],
 }
 
 

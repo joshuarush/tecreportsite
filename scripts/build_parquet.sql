@@ -453,3 +453,145 @@ COPY (
   ORDER BY report_id
 ) TO 'data/reports.parquet'
   (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+
+-- === COMPACT CONTRIBUTOR SEARCH INDEX ===
+-- The transaction table keeps the original source name. This small index
+-- expands the vendored Carlton Northern nickname pairs into searchable
+-- aliases, while retaining source_name so the browser can fetch only the
+-- matching transactions from the range-backed main parquet file.
+COPY (
+  WITH base AS (
+    SELECT
+      contributor_name AS source_name,
+      UPPER(TRIM(REGEXP_REPLACE(COALESCE(contributor_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS source_name_normalized,
+      contributor_zip5,
+      contributor_city,
+      contributor_state,
+      contributor_type,
+      amount,
+      date
+    FROM read_parquet('data/contributions_2020.parquet')
+    WHERE contributor_name IS NOT NULL AND TRIM(contributor_name) <> ''
+  ), groups AS (
+    SELECT
+      source_name,
+      source_name_normalized,
+      contributor_zip5,
+      contributor_city,
+      contributor_state,
+      contributor_type,
+      COUNT(*) AS gift_count,
+      SUM(amount) AS total_amount,
+      MIN(date) AS first_date,
+      MAX(date) AS last_date
+    FROM base
+    GROUP BY ALL
+  ), variants AS (
+    SELECT g.*, g.source_name_normalized AS normalized_name
+    FROM groups g
+    UNION
+    SELECT g.*, TRIM(n.name2 || SUBSTR(g.source_name_normalized, LENGTH(n.name1) + 1)) AS normalized_name
+    FROM groups g
+    JOIN read_csv_auto('nicknames.csv', header=true, all_varchar=true) n
+      ON g.contributor_type = 'INDIVIDUAL'
+      AND REGEXP_EXTRACT(LOWER(g.source_name_normalized), '^([^ ]+)', 1) = LOWER(n.name1)
+  )
+  SELECT
+    normalized_name,
+    LIST(DISTINCT source_name) AS source_names,
+    CASE WHEN REGEXP_MATCHES(normalized_name, '^[^ ]+ [A-Z] [^ ]+$')
+      THEN REGEXP_EXTRACT(normalized_name, '^[^ ]+ ([A-Z]) ', 1) ELSE NULL END AS middle_initial,
+    contributor_zip5,
+    contributor_city,
+    contributor_state,
+    contributor_type,
+    SUM(gift_count) AS gift_count,
+    SUM(total_amount) AS total_amount,
+    MIN(first_date) AS first_date,
+    MAX(last_date) AS last_date
+  FROM variants
+  WHERE normalized_name <> ''
+  GROUP BY ALL
+  ORDER BY normalized_name, contributor_zip5, contributor_city, contributor_state
+) TO 'data/contributor_index.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+
+-- === COMPACT PAYEE SEARCH INDEX ===
+COPY (
+  SELECT
+    UPPER(TRIM(REGEXP_REPLACE(COALESCE(payee_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS normalized_name,
+    LIST(DISTINCT payee_name) AS source_names,
+    payee_zip5,
+    payee_city,
+    payee_state,
+    payee_type,
+    COUNT(*) AS gift_count,
+    SUM(amount) AS total_amount,
+    MIN(date) AS first_date,
+    MAX(date) AS last_date
+  FROM read_parquet('data/expenditures.parquet')
+  WHERE payee_name IS NOT NULL AND TRIM(payee_name) <> ''
+  GROUP BY normalized_name, payee_zip5, payee_city, payee_state, payee_type
+  ORDER BY normalized_name, payee_zip5, payee_city, payee_state
+) TO 'data/payee_index.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+
+-- === CONTRIBUTOR IDENTITY LINKS ===
+-- A link is emitted only for an exact normalized name match and compatible
+-- non-empty city/state values. Empty locality fields are treated as unknown,
+-- not as proof of identity.
+COPY (
+  WITH contributors AS (
+    SELECT DISTINCT
+      contributor_name AS source_name,
+      contributor_city AS source_city,
+      contributor_state AS source_state,
+      UPPER(REGEXP_REPLACE(COALESCE(contributor_name, ''), '[^A-Za-z0-9]+', '', 'g')) AS normalized_name
+    FROM read_parquet('data/contributions_2020.parquet')
+    WHERE contributor_name IS NOT NULL AND TRIM(contributor_name) <> ''
+  ), filer_names AS (
+    SELECT id AS target_filer_id, name AS target_name, city AS target_city, state AS target_state,
+      UPPER(REGEXP_REPLACE(COALESCE(name, ''), '[^A-Za-z0-9]+', '', 'g')) AS normalized_name
+    FROM read_parquet('data/filers.parquet')
+  ), payees AS (
+    SELECT DISTINCT payee_name AS target_name, payee_city AS target_city, payee_state AS target_state,
+      UPPER(REGEXP_REPLACE(COALESCE(payee_name, ''), '[^A-Za-z0-9]+', '', 'g')) AS normalized_name,
+      CONCAT_WS('|', UPPER(REGEXP_REPLACE(COALESCE(payee_name, ''), '[^A-Za-z0-9]+', '', 'g')),
+        UPPER(TRIM(COALESCE(payee_city, ''))), UPPER(TRIM(COALESCE(payee_state, '')))) AS target_payee_key
+    FROM read_parquet('data/expenditures.parquet')
+    WHERE payee_name IS NOT NULL AND TRIM(payee_name) <> ''
+  )
+  SELECT DISTINCT
+    'entity_filer' AS link_type,
+    c.source_name,
+    c.source_city,
+    c.source_state,
+    f.target_name,
+    f.target_city,
+    f.target_state,
+    f.target_filer_id,
+    NULL::VARCHAR AS target_payee_key
+  FROM contributors c
+  JOIN filer_names f ON c.normalized_name = f.normalized_name
+    AND (NULLIF(TRIM(c.source_city), '') IS NULL OR NULLIF(TRIM(f.target_city), '') IS NULL OR UPPER(TRIM(c.source_city)) = UPPER(TRIM(f.target_city)))
+    AND (NULLIF(TRIM(c.source_state), '') IS NULL OR NULLIF(TRIM(f.target_state), '') IS NULL OR UPPER(TRIM(c.source_state)) = UPPER(TRIM(f.target_state)))
+  WHERE c.normalized_name <> ''
+  UNION ALL
+  SELECT DISTINCT
+    'contributor_payee' AS link_type,
+    c.source_name,
+    c.source_city,
+    c.source_state,
+    p.target_name,
+    p.target_city,
+    p.target_state,
+    NULL::VARCHAR AS target_filer_id,
+    p.target_payee_key
+  FROM contributors c
+  JOIN payees p ON c.normalized_name = p.normalized_name
+    AND (NULLIF(TRIM(c.source_city), '') IS NULL OR NULLIF(TRIM(p.target_city), '') IS NULL OR UPPER(TRIM(c.source_city)) = UPPER(TRIM(p.target_city)))
+    AND (NULLIF(TRIM(c.source_state), '') IS NULL OR NULLIF(TRIM(p.target_state), '') IS NULL OR UPPER(TRIM(c.source_state)) = UPPER(TRIM(p.target_state)))
+  WHERE c.normalized_name <> ''
+  ORDER BY link_type, source_name, target_name
+) TO 'data/identity_links.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);

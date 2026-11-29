@@ -185,7 +185,7 @@ These two tables have the same 42-column schema. The second contains the active,
 
 The manifest retains the schema-1 keys `schema`, `version`, `built_at`, `data_through`, `source`, `files`, and `stats`. `schema` is now `2`; each `files` entry adds `lazy`, and the existing stats object adds `loans` and `candidate_links`. The `tables` object contains per-file diagnostics and remains additive. A schema-1 frontend can continue using the existing file names, sizes, hashes, row counts, and four original stats keys.
 
-`lazy: true` is set for `pre2020_contributions.parquet` and `expenditure_addresses.parquet`; all other published files are eager. The manifest is uploaded after all Parquet files.
+`lazy: true` is set for `pre2020_contributions.parquet`, `expenditure_addresses.parquet`, and `identity_links.parquet`; all other published files are eager. The manifest is uploaded after all Parquet files.
 
 ## Validation and local output
 
@@ -196,3 +196,73 @@ TEC_BIN_DIR="$PWD/tmp/d1/duckdb-bin" python3 scripts/refresh/test_schema_contrac
 ```
 
 The completed local build is in `data/`. It is gitignored, as are the downloaded archive and DuckDB scratch files under `tmp/`.
+
+## Browser delivery and search indexes
+
+The browser registers published Parquet files with DuckDB-WASM's HTTP file
+protocol. Queries therefore read the Parquet footer and only the required
+columns and row groups through HTTP `Range` requests; the frontend no longer
+downloads every file into IndexedDB before a search can start. The data origin
+can be overridden for local testing with `PUBLIC_DATA_BASE_URL`, for example:
+
+```bash
+PUBLIC_DATA_BASE_URL=http://127.0.0.1:8787 bun run dev
+```
+
+The manifest now includes three schema-v2 search/identity artifacts:
+
+- `contributor_index.parquet` expands the vendored Carlton Northern nickname
+  pairs into normalized display-name aliases, retaining source names, ZIP5,
+  city, state, contributor type, gift count, total, and first/last dates.
+- `payee_index.parquet` provides the equivalent compact lookup for payees.
+- `identity_links.parquet` is lazy and contains only exact normalized-name
+  matches with compatible city/state values. Its `link_type` is either
+  `entity_filer` or `contributor_payee`.
+
+`pre2020_contributions.parquet` and `expenditure_addresses.parquet` remain
+lazy. The contributor page requests pre-2020 rows only when the user checks
+“Include pre-2020 records”; expenditure street lines are requested only when
+an individual row is expanded.
+
+The nickname source is vendored at
+`scripts/refresh/vendor/nicknames.csv` under the Apache-2.0 license in the
+adjacent `nicknames-LICENSE.txt` file. The index build copies it into the
+temporary DuckDB staging directory.
+
+## R2 CORS
+
+DuckDB-WASM needs the response `Content-Length` exposed when it probes a
+remote Parquet file with a range request. `Content-Range` and `Accept-Ranges`
+are also exposed for diagnostics and browser compatibility. The current R2
+configuration does not expose these headers, so apply this bucket CORS policy
+before relying on production range reads:
+
+```json
+[
+  {
+    "AllowedOrigins": ["*"],
+    "AllowedMethods": ["GET", "HEAD"],
+    "AllowedHeaders": ["Range", "Origin", "Accept"],
+    "ExposeHeaders": ["Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"],
+    "MaxAgeSeconds": 86400
+  }
+]
+```
+
+Do not upload or change this policy from the refresh job. Verify a production
+origin with an `OPTIONS` request and a `Range: bytes=0-0` GET after applying it.
+
+## Local range-read measurement
+
+The local comparison uses the schema-v2 files in `data/`, a static server
+that returns `206 Partial Content`, and a headless Chromium run. “Before” is
+the old startup behavior, estimated as the sum of all published Parquet file
+sizes because it buffered every file before rendering. “After” counts browser
+response bodies while DuckDB-WASM uses HTTP ranges. Record the measured values
+in this table whenever the local dataset is rebuilt:
+
+| Checkpoint | Before: full-file estimate | After: HTTP ranges | Method |
+|---|---:|---:|---|
+| Homepage usable | 0 B / 2.3 s (static) | 0 B / 2.3 s | Chromium response capture |
+| Large-filer profile fully rendered | 1.08 GB / 33.9 s | 745.4 MB / 35.3 s | Chromium response capture; filer `00059791` |
+| Contributor name search returns | 900.4 MB / 12.2 s | 904.4 MB / 15.3 s | Chromium response capture; indexed name query |

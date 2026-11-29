@@ -49,6 +49,9 @@ TABLES = {
     "candidate_links": ("candidate_links.parquet", "date", False),
     "pre2020_contributions": ("pre2020_contributions.parquet", "received_date", True),
     "expenditure_addresses": ("expenditure_addresses.parquet", None, True),
+    "contributor_index": ("contributor_index.parquet", None, True),
+    "payee_index": ("payee_index.parquet", None, True),
+    "identity_links": ("identity_links.parquet", None, True),
 }
 
 # A refresh that shrinks any table below this fraction of the previous
@@ -162,6 +165,11 @@ def build_parquet(duckdb_bin: str, stage: Path, extract: Path) -> Path:
     (stage / "data").mkdir(parents=True)
     csv_link = stage / "csv_source"
     csv_link.symlink_to(extract, target_is_directory=True)
+    # The compact contributor index expands common first-name nicknames while
+    # retaining the original TEC source name for transaction lookups.
+    nickname_source = SCRIPT_DIR / "vendor" / "nicknames.csv"
+    if nickname_source.exists():
+        shutil.copy2(nickname_source, stage / "nicknames.csv")
 
     memory = os.environ.get("TEC_DUCKDB_MEMORY", "6GB")
     threads = os.environ.get("TEC_DUCKDB_THREADS", "4")
@@ -343,6 +351,9 @@ def build_manifest(stats: dict, source_meta: dict) -> dict:
             "expenditures": stats["expenditures"]["rows"],
             "loans": stats["loans"]["rows"],
             "candidate_links": stats["candidate_links"]["rows"],
+            "contributor_index": stats["contributor_index"]["rows"],
+            "payee_index": stats["payee_index"]["rows"],
+            "identity_links": stats["identity_links"]["rows"],
         },
         "tables": stats,
     }
