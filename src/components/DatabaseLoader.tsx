@@ -1,6 +1,5 @@
 import { useState, useEffect } from 'react';
-import { onInitProgressChange, waitForInit, clearCache, getCacheInfo, getDataManifest, type InitProgress } from '../lib/duckdb';
-import { formatBytes } from '../lib/parquet-cache';
+import { onInitProgressChange, waitForInit, getDataManifest, formatBytes, type InitProgress } from '../lib/duckdb';
 
 interface DatabaseLoaderProps {
   children: React.ReactNode;
@@ -8,15 +7,12 @@ interface DatabaseLoaderProps {
 
 export default function DatabaseLoader({ children }: DatabaseLoaderProps) {
   const [progress, setProgress] = useState<InitProgress>({ status: 'idle', error: null });
-  const [cacheSize, setCacheSize] = useState<number>(0);
   const [downloadSize, setDownloadSize] = useState<number>(0);
   const [dataThrough, setDataThrough] = useState<string | null>(null);
 
   useEffect(() => {
-    // Check cache size
-    getCacheInfo().then(info => setCacheSize(info.totalSize));
-
-    // Manifest gives us the real download size and data recency
+    // Manifest gives us the data recency and the sum of published file sizes.
+    // It is a reference point only: the browser now reads Parquet by range.
     getDataManifest().then(manifest => {
       if (!manifest) return;
       setDownloadSize(manifest.files.reduce((sum, f) => sum + f.size, 0));
@@ -37,14 +33,7 @@ export default function DatabaseLoader({ children }: DatabaseLoaderProps) {
     return unsubscribe;
   }, []);
 
-  const sizeText = downloadSize > 0 ? `~${formatBytes(downloadSize)}` : '~290MB';
-
-  const handleClearCache = async () => {
-    if (confirm(`Clear cached data? You will need to re-download ${sizeText} on next visit.`)) {
-      await clearCache();
-      window.location.reload();
-    }
-  };
+  const sizeText = downloadSize > 0 ? `~${formatBytes(downloadSize)} published` : 'published size unavailable';
 
   if (progress.status === 'ready') {
     return <>{children}</>;
@@ -69,12 +58,6 @@ export default function DatabaseLoader({ children }: DatabaseLoaderProps) {
           >
             Try Again
           </button>
-          <button
-            onClick={handleClearCache}
-            className="px-4 py-2 border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 transition-colors"
-          >
-            Clear Cache
-          </button>
         </div>
       </div>
     );
@@ -86,7 +69,7 @@ export default function DatabaseLoader({ children }: DatabaseLoaderProps) {
       case 'loading-wasm':
         return 'Loading database engine...';
       case 'checking-cache':
-        return 'Checking local cache...';
+        return 'Checking data manifest...';
       case 'downloading':
         return progress.currentFile
           ? `Downloading ${progress.currentFile}...`
@@ -103,16 +86,14 @@ export default function DatabaseLoader({ children }: DatabaseLoaderProps) {
     if (progress.status === 'downloading' && progress.downloadedBytes && progress.totalBytes) {
       return `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}`;
     }
-    if (progress.cached) {
-      return 'Loading from local cache (no network)';
-    }
+    if (progress.cached) return 'Loading from local cache (no network)';
     if (progress.status === 'loading-wasm') {
       return 'Setting up the in-browser SQL engine...';
     }
     if (progress.status === 'checking-cache') {
-      return 'Checking if data is already cached locally...';
+      return 'Checking the published schema and range endpoint...';
     }
-    return `First load downloads ${sizeText}, then it's cached locally`;
+    return `Reads only the Parquet ranges needed for this query (published data: ${sizeText})`;
   };
 
   return (
@@ -175,23 +156,6 @@ export default function DatabaseLoader({ children }: DatabaseLoaderProps) {
             />
           </div>
         </div>
-      )}
-
-      {/* Cache indicator */}
-      {progress.cached && (
-        <div className="flex items-center gap-2 text-green-600 text-sm">
-          <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-          </svg>
-          <span>Using cached data</span>
-        </div>
-      )}
-
-      {/* Cache info */}
-      {cacheSize > 0 && (
-        <p className="text-xs text-slate-400 mt-4">
-          Local cache: {formatBytes(cacheSize)}
-        </p>
       )}
 
       {/* Data recency from manifest */}

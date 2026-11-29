@@ -15,11 +15,16 @@ const COLUMNS: Column<Contribution>[] = [
     render: (row) => (
       <div>
         <a
-          href={`/search/contributors?q=${encodeURIComponent(row.contributor_name || '')}${row.contributor_city ? `&city=${encodeURIComponent(row.contributor_city)}` : ''}`}
+          href={row.contributor_type === 'INDIVIDUAL'
+            ? `/contributor?name=${encodeURIComponent(row.contributor_name || '')}${row.contributor_zip5 ? `&zip=${encodeURIComponent(row.contributor_zip5)}` : ''}`
+            : row.entity_filer_id
+              ? `/candidate?id=${encodeURIComponent(row.entity_filer_id)}`
+            : `/search/contributors?q=${encodeURIComponent(row.contributor_name || '')}${row.contributor_city ? `&city=${encodeURIComponent(row.contributor_city)}` : ''}`}
           className="font-medium text-texas-blue hover:text-blue-700 text-sm block"
         >
           {row.contributor_name || 'Unknown'}
         </a>
+        {row.in_kind && <span className="inline-flex mt-1 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-100 text-amber-800">In-kind</span>}
         {row.contributor_employer && (
           <div className="text-xs text-slate-500">{row.contributor_employer}</div>
         )}
@@ -121,7 +126,8 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
   }, [query, filters, sortState]);
 
   useEffect(() => {
-    if (initialized) {
+    const hasFilter = Object.values(filters).some(value => Boolean(value));
+    if (initialized && (query.trim() || hasFilter)) {
       performSearch();
     }
   }, [initialized, filters, sortState]); // eslint-disable-line react-hooks/exhaustive-deps

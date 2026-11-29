@@ -12,12 +12,15 @@ import {
   getContributionsForFilerFull,
   getExpendituresForFilerFull,
   getLedgerForFilerFull,
+  getLoansForFiler,
+  getCandidateLinksForFiler,
+  getExpenditureAddress,
   formatCurrency,
   formatDateInt,
 } from '../lib/search';
 import { CONTRIBUTION_COLUMNS, EXPENDITURE_COLUMNS, LEDGER_COLUMNS } from '../lib/transaction-columns';
 import { getPartyTag, type PartyTag } from '../lib/party-tags';
-import type { Filer, Contribution, Expenditure, LedgerTransaction, LatestReport, ReportTimelinePoint, SortParams } from '../lib/search';
+import type { Filer, Contribution, Expenditure, LedgerTransaction, LatestReport, ReportTimelinePoint, SortParams, Loan, CandidateLink, ExpenditureAddress } from '../lib/search';
 
 interface CandidateProfileProps {
   filerId: string;
@@ -32,6 +35,17 @@ interface TopDonor {
 type DatePreset = 'all' | '2025' | '2024' | '2023' | '2022' | 'custom';
 type TransactionTab = 'contributions' | 'expenditures' | 'ledger';
 
+function ExpenditureDetails({ expenditureId }: { expenditureId: string }) {
+  const [address, setAddress] = useState<ExpenditureAddress | null>(null);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    getExpenditureAddress(expenditureId).then(setAddress).finally(() => setLoading(false));
+  }, [expenditureId]);
+  if (loading) return <span className="text-sm text-slate-500">Loading payee address…</span>;
+  if (!address || (!address.payee_street_1 && !address.payee_city && !address.payee_postal_code)) return <span className="text-sm text-slate-500">No payee address reported.</span>;
+  return <div className="text-sm text-slate-700"><strong>Payee address:</strong> {[address.payee_street_1, address.payee_street_2, [address.payee_city, address.payee_state, address.payee_postal_code].filter(Boolean).join(', ')].filter(Boolean).map((line, index) => <div key={index}>{line}</div>)}</div>;
+}
+
 export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   const [filer, setFiler] = useState<Filer | null>(null);
   const [latestReport, setLatestReport] = useState<LatestReport | null>(null);
@@ -40,6 +54,8 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   const [contributions, setContributions] = useState<Contribution[]>([]);
   const [expenditures, setExpenditures] = useState<Expenditure[]>([]);
   const [ledger, setLedger] = useState<LedgerTransaction[]>([]);
+  const [loans, setLoans] = useState<Loan[]>([]);
+  const [candidateLinks, setCandidateLinks] = useState<CandidateLink[]>([]);
   const [contributionsTotal, setContributionsTotal] = useState(0);
   const [expendituresTotal, setExpendituresTotal] = useState(0);
   const [ledgerTotal, setLedgerTotal] = useState(0);
@@ -98,16 +114,20 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
     async function loadFiler() {
       setLoading(true);
       try {
-        const [profileData, report, tag] = await Promise.all([
+        const [profileData, report, tag, filerLoans, links] = await Promise.all([
           getFilerById(filerId),
           getLatestReport(filerId),
           getPartyTag(filerId),
+          getLoansForFiler(filerId),
+          getCandidateLinksForFiler(filerId),
         ]);
         if (profileData) {
           setFiler(profileData.filer);
         }
         setLatestReport(report);
         setPartyTag(tag);
+        setLoans(filerLoans);
+        setCandidateLinks(links);
       } catch (error) {
         console.error('Error loading filer:', error);
       } finally {
@@ -527,6 +547,30 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
           </div>
         </div>
 
+        {/* Filer address */}
+        {(filer.street_addr1 || filer.city || filer.state || filer.zip5) && (
+          <section className="rounded-xl border border-slate-200 bg-white p-6">
+            <h2 className="text-lg font-semibold text-slate-900">Filer address</h2>
+            <p className="mt-2 text-sm text-slate-700">
+              {[filer.street_addr1, filer.street_addr2, [filer.city, filer.state, filer.zip5 || filer.postal_code].filter(Boolean).join(', ')].filter(Boolean).map((line, index) => <span key={index} className="block">{line}</span>)}
+            </p>
+          </section>
+        )}
+
+        {loans.length > 0 && (
+          <section className="rounded-xl border border-slate-200 bg-white p-6">
+            <h2 className="text-lg font-semibold text-slate-900">Loans</h2>
+            <div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Lender</th><th className="px-3 py-2">Date</th><th className="px-3 py-2 text-right">Amount</th><th className="px-3 py-2">Terms</th></tr></thead><tbody>{loans.map(loan => <tr key={loan.loan_id} className="border-b border-slate-100"><td className="px-3 py-2">{loan.lender_name || 'Unknown'} {loan.is_candidate_loan && <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">Candidate self-loan</span>}</td><td className="px-3 py-2">{formatDateInt(loan.date)}</td><td className="px-3 py-2 text-right font-medium">{formatCurrency(loan.amount)}</td><td className="px-3 py-2 text-slate-600">{loan.interest_rate != null ? `${loan.interest_rate}% interest` : 'Interest not reported'}{loan.maturity_date ? ` · matures ${formatDateInt(loan.maturity_date)}` : ''}</td></tr>)}</tbody></table></div>
+          </section>
+        )}
+
+        {candidateLinks.length > 0 && (
+          <section className="rounded-xl border border-slate-200 bg-white p-6">
+            <h2 className="text-lg font-semibold text-slate-900">Spending by others for/against this candidate</h2>
+            <div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Spender</th><th className="px-3 py-2">Date</th><th className="px-3 py-2 text-right">Amount</th><th className="px-3 py-2">Description</th></tr></thead><tbody>{candidateLinks.map((link, index) => <tr key={`${link.filer_id}-${link.date}-${link.amount}-${index}`} className="border-b border-slate-100"><td className="px-3 py-2"><a className="text-texas-blue hover:text-blue-700" href={`/candidate?id=${link.filer_id}`}>{link.spender_name || link.filer_id}</a></td><td className="px-3 py-2">{formatDateInt(link.date)}</td><td className="px-3 py-2 text-right font-medium">{formatCurrency(link.amount)}</td><td className="px-3 py-2 text-slate-600">{link.description || '—'}</td></tr>)}</tbody></table></div>
+          </section>
+        )}
+
         {/* Charts Row */}
         <div className="grid md:grid-cols-2 gap-6">
           <TopDonorsChart donors={topDonors} />
@@ -571,6 +615,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
             rowKey={(row: any) => row.transaction_type ? `${row.transaction_type}-${row.id}` : row.contribution_id || row.expenditure_id || row.id || `${row.date}-${row.amount}-${row.name}`}
             totalCount={activeTotal}
             emptyMessage={activeEmptyMessage}
+            renderDetails={activeTransactionTab === 'expenditures' ? (row: Expenditure) => <ExpenditureDetails expenditureId={row.expenditure_id} /> : undefined}
           />
         </div>
       </div>

@@ -1,4 +1,4 @@
-import { useMemo, useCallback } from 'react';
+import { Fragment, useMemo, useCallback, useState } from 'react';
 
 // ============================================
 // GENERIC DATA TABLE COMPONENT
@@ -32,6 +32,7 @@ interface DataTableProps<T> {
   rowKey: (row: T) => string;
   totalCount?: number;
   resultCap?: number;
+  renderDetails?: (row: T) => React.ReactNode;
 }
 
 function SortIndicator({ direction }: { direction: SortDirection | null }) {
@@ -110,7 +111,9 @@ export default function DataTable<T>({
   rowKey,
   totalCount,
   resultCap = 5000,
+  renderDetails,
 }: DataTableProps<T>) {
+  const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
   const visibleColumns = useMemo(
     () => columns, // all columns passed through; hiding handled via CSS class
     [columns]
@@ -201,6 +204,7 @@ export default function DataTable<T>({
                   </th>
                 );
               })}
+              {renderDetails && <th className="w-10 px-2" scope="col"><span className="sr-only">Details</span></th>}
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
@@ -208,12 +212,13 @@ export default function DataTable<T>({
               <LoadingRows cols={visibleColumns.length} />
             ) : data.length === 0 ? (
               <tr>
-                <td colSpan={visibleColumns.length} className="px-4 py-12 text-center text-slate-500">
+                <td colSpan={visibleColumns.length + (renderDetails ? 1 : 0)} className="px-4 py-12 text-center text-slate-500">
                   {emptyMessage}
                 </td>
               </tr>
             ) : (
               data.map(row => (
+                <Fragment key={rowKey(row)}>
                 <tr key={rowKey(row)} className="hover:bg-slate-50">
                   {visibleColumns.map(col => {
                     const cellClass = [
@@ -230,7 +235,10 @@ export default function DataTable<T>({
                       </td>
                     );
                   })}
+                  {renderDetails && <td className="px-2 py-3 text-center"><button type="button" aria-expanded={expandedRows.has(rowKey(row))} aria-label={`${expandedRows.has(rowKey(row)) ? 'Hide' : 'Show'} details`} onClick={() => setExpandedRows(previous => { const next = new Set(previous); const key = rowKey(row); if (next.has(key)) next.delete(key); else next.add(key); return next; })} className="rounded px-2 py-1 text-slate-500 hover:bg-slate-100">{expandedRows.has(rowKey(row)) ? '−' : '+'}</button></td>}
                 </tr>
+                {renderDetails && expandedRows.has(rowKey(row)) && <tr key={`${rowKey(row)}-details`}><td colSpan={visibleColumns.length + 1} className="bg-slate-50 px-4 py-4">{renderDetails(row)}</td></tr>}
+                </Fragment>
               ))
             )}
           </tbody>

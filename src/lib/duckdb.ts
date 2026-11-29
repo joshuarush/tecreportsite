@@ -1,17 +1,11 @@
 import * as duckdb from '@duckdb/duckdb-wasm';
-import {
-  getCachedFile,
-  setCachedFile,
-  downloadWithProgress,
-  formatBytes,
-  isCacheAvailable,
-  getCacheInfo,
-  clearCache as clearParquetCache,
-} from './parquet-cache';
 import { buildPartyTagsValuesSql, getAllPartyTags } from './party-tags';
+import { normalizeDisplayName } from './name-normalization';
 
-// R2 bucket URL (custom domain with CDN caching)
-const R2_BASE = 'https://tec-data.joshuaru.sh';
+// R2 bucket URL (custom domain with CDN caching). Astro exposes PUBLIC_*
+// variables to browser builds, so local Range-capable data servers can be used
+// for development and performance testing.
+export const DATA_BASE_URL = (import.meta.env.PUBLIC_DATA_BASE_URL || 'https://tec-data.joshuaru.sh').replace(/\/$/, '');
 
 /**
  * Data manifest published to R2 by scripts/refresh/tec_refresh.py alongside
@@ -24,12 +18,17 @@ export interface DataManifest {
   version: string;
   built_at: string;
   data_through: number; // YYYYMMDD
-  files: { name: string; size: number; sha256: string; rows: number }[];
+  files: { name: string; size: number; sha256: string; rows: number; lazy?: boolean }[];
   stats: {
     filers: number;
     reports: number;
     contributions: number;
     expenditures: number;
+    loans?: number;
+    candidate_links?: number;
+    contributor_index?: number;
+    payee_index?: number;
+    identity_links?: number;
   };
 }
 
@@ -40,13 +39,31 @@ interface ParquetFileEntry {
 }
 
 const FALLBACK_PARQUET_FILES: ParquetFileEntry[] = [
-  { name: 'filers.parquet', size: 382864 },
-  { name: 'reports.parquet', size: 7484732 },
-  { name: 'expenditures.parquet', size: 77881659 },
-  { name: 'contributions_2020.parquet', size: 199865528 },
+  { name: 'filers.parquet', size: 0 },
+  { name: 'reports.parquet', size: 0 },
+  { name: 'expenditures.parquet', size: 0 },
+  { name: 'contributions_2020.parquet', size: 0 },
+  { name: 'loans.parquet', size: 0 },
+  { name: 'candidate_links.parquet', size: 0 },
+  { name: 'contributor_index.parquet', size: 0 },
+  { name: 'payee_index.parquet', size: 0 },
+  { name: 'identity_links.parquet', size: 0 },
 ];
 
 let manifestPromise: Promise<DataManifest | null> | null = null;
+
+export function parseDataManifest(value: unknown): DataManifest {
+  if (!value || typeof value !== 'object') throw new Error('manifest is not an object');
+  const manifest = value as Partial<DataManifest>;
+  if (manifest.schema !== 2) throw new Error(`unsupported data schema ${String(manifest.schema)}`);
+  if (!Array.isArray(manifest.files) || manifest.files.length === 0) throw new Error('manifest has no files');
+  for (const file of manifest.files) {
+    if (!file || typeof file.name !== 'string' || typeof file.size !== 'number' || typeof file.rows !== 'number') {
+      throw new Error('manifest contains an invalid file entry');
+    }
+  }
+  return manifest as DataManifest;
+}
 
 export function getDataManifest(): Promise<DataManifest | null> {
   if (!manifestPromise) {
@@ -54,17 +71,13 @@ export function getDataManifest(): Promise<DataManifest | null> {
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 8000);
-        const res = await fetch(`${R2_BASE}/manifest.json`, {
+        const res = await fetch(`${DATA_BASE_URL}/manifest.json`, {
           cache: 'no-store',
           signal: controller.signal,
         });
         clearTimeout(timer);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const manifest = (await res.json()) as DataManifest;
-        if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
-          throw new Error('manifest has no files');
-        }
-        return manifest;
+        return parseDataManifest(await res.json());
       } catch (error) {
         console.warn('Data manifest unavailable, using built-in file list:', error);
         return null;
@@ -72,6 +85,20 @@ export function getDataManifest(): Promise<DataManifest | null> {
     })();
   }
   return manifestPromise;
+}
+
+async function assertRangeDataServer(fileName: string): Promise<void> {
+  const response = await fetch(`${DATA_BASE_URL}/${fileName}`, {
+    headers: { Range: 'bytes=0-0' },
+    cache: 'no-store',
+  });
+  const contentRange = response.headers.get('Content-Range');
+  const contentLength = response.headers.get('Content-Length');
+  if (response.status !== 206 || !contentRange || !contentLength) {
+    throw new Error(
+      `Data server must expose byte-range metadata for ${fileName} (expected 206 with Content-Range and Content-Length).`,
+    );
+  }
 }
 
 /** Format a YYYYMMDD integer like 20260702 as "Jul 2, 2026" */
@@ -87,6 +114,9 @@ let db: duckdb.AsyncDuckDB | null = null;
 let connection: duckdb.AsyncDuckDBConnection | null = null;
 let initialized = false;
 let initPromise: Promise<void> | null = null;
+let availableParquetFiles = new Set<string>();
+const createdLazyViews = new Set<string>();
+const lazyViewPromises = new Map<string, Promise<boolean>>();
 
 // Initialization status tracking
 export type InitStatus =
@@ -162,6 +192,10 @@ export interface Filer {
   office_district?: string;
   city?: string;
   state?: string;
+  street_addr1?: string;
+  street_addr2?: string;
+  zip5?: string;
+  postal_code?: string;
   status?: string;
 }
 
@@ -180,6 +214,15 @@ export interface Contribution {
   date: number;
   received_date: number;
   description?: string;
+  report_id?: number;
+  contributor_zip5?: string;
+  contributor_name_first?: string;
+  contributor_name_middle?: string;
+  contributor_name_last?: string;
+  contributor_name_suffix?: string;
+  contributor_job_title?: string;
+  in_kind?: boolean;
+  entity_filer_id?: string;
 }
 
 export interface Expenditure {
@@ -196,6 +239,12 @@ export interface Expenditure {
   category?: string;
   category_code?: string;
   description?: string;
+  report_id?: number;
+  payee_zip5?: string;
+  payee_type?: string;
+  payee_street_1?: string;
+  payee_street_2?: string;
+  payee_postal_code?: string;
 }
 
 export interface LedgerTransaction {
@@ -229,56 +278,6 @@ export interface Report {
   loan_balance?: number;
 }
 
-// Load a parquet file (from cache or download)
-async function loadParquetFile(
-  file: ParquetFileEntry,
-  fileIndex: number,
-  totalFiles: number
-): Promise<ArrayBuffer> {
-  const url = `${R2_BASE}/${file.name}`;
-
-  // Check cache first; a version mismatch against the manifest is a miss
-  const cached = await getCachedFile(url, file.version);
-  if (cached) {
-    console.log(`Loaded ${file.name} from cache (${formatBytes(cached.byteLength)})`);
-    setProgress({
-      currentFile: file.name,
-      fileProgress: 100,
-      totalProgress: Math.round(((fileIndex + 1) / totalFiles) * 100),
-      cached: true,
-    });
-    return cached;
-  }
-
-  // Download with progress
-  console.log(`Downloading ${file.name}...`);
-  setProgress({
-    status: 'downloading',
-    currentFile: file.name,
-    fileProgress: 0,
-    cached: false,
-  });
-
-  const data = await downloadWithProgress(url, (loaded, total) => {
-    const fileProgress = Math.round((loaded / total) * 100);
-    const baseProgress = (fileIndex / totalFiles) * 100;
-    const fileContribution = (1 / totalFiles) * 100 * (loaded / total);
-
-    setProgress({
-      fileProgress,
-      totalProgress: Math.round(baseProgress + fileContribution),
-      downloadedBytes: loaded,
-      totalBytes: total,
-    });
-  });
-
-  // Cache for next time, tagged with the manifest version
-  await setCachedFile(url, data, file.version);
-  console.log(`Downloaded and cached ${file.name} (${formatBytes(data.byteLength)})`);
-
-  return data;
-}
-
 // Initialize DuckDB-WASM
 async function initDuckDB(): Promise<void> {
   if (initialized) return;
@@ -286,15 +285,6 @@ async function initDuckDB(): Promise<void> {
 
   initPromise = (async () => {
     try {
-      // Check if IndexedDB is available
-      const cacheAvailable = await isCacheAvailable();
-      if (cacheAvailable) {
-        const cacheInfo = await getCacheInfo();
-        if (cacheInfo.files.length > 0) {
-          console.log(`Cache contains ${cacheInfo.files.length} files (${formatBytes(cacheInfo.totalSize)})`);
-        }
-      }
-
       setProgress({ status: 'loading-wasm' });
       console.log('Initializing DuckDB-WASM...');
 
@@ -311,11 +301,24 @@ async function initDuckDB(): Promise<void> {
 
       db = new duckdb.AsyncDuckDB(logger, worker);
       await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+      // R2 and the local test server both support byte ranges. Keep the
+      // runtime on its range-capable path; the preflight below rejects a
+      // server whose exposed metadata would otherwise trigger a full read.
+      await db.open({
+        filesystem: {
+          // DuckDB's browser runtime uses a one-byte GET for the metadata
+          // probe. Keep HEAD probing disabled because common static servers
+          // correctly answer HEAD with 200 even when GET supports ranges.
+          reliableHeadRequests: false,
+          allowFullHTTPReads: true,
+          forceFullHTTPReads: false,
+        },
+      });
 
       connection = await db.connect();
 
       setProgress({ status: 'checking-cache' });
-      console.log('Loading parquet files...');
+      console.log(`Registering range-backed parquet files from ${DATA_BASE_URL}...`);
 
       // The manifest tells us the current file versions; without it we
       // fall back to the built-in list and accept whatever is cached.
@@ -324,19 +327,23 @@ async function initDuckDB(): Promise<void> {
         ? manifest.files.map(f => ({ name: f.name, size: f.size, version: f.sha256 }))
         : FALLBACK_PARQUET_FILES;
 
-      // Load all parquet files (from cache or download)
-      const files: Record<string, ArrayBuffer> = {};
+      // Do this before DuckDB opens a file. Without exposed range metadata,
+      // this DuckDB-WASM version can fall back to a full GET. A clear startup
+      // error is safer than silently downloading a gigabyte of campaign data.
+      await assertRangeDataServer(parquetFiles[0].name);
+
+      setProgress({ status: 'loading-data', totalProgress: 10, cached: false });
+
+      // HTTP registration leaves Parquet remote. DuckDB-WASM reads only the
+      // footer, required row groups, and required columns through Range
+      // requests instead of buffering the whole table in IndexedDB.
       for (let i = 0; i < parquetFiles.length; i++) {
         const file = parquetFiles[i];
-        files[file.name] = await loadParquetFile(file, i, parquetFiles.length);
-      }
-
-      setProgress({ status: 'loading-data', totalProgress: 100 });
-      console.log('Registering parquet files with DuckDB...');
-
-      // Register files with DuckDB
-      for (const [name, data] of Object.entries(files)) {
-        await db.registerFileBuffer(name, new Uint8Array(data));
+        setProgress({
+          currentFile: file.name,
+          totalProgress: 10 + Math.round(((i + 1) / parquetFiles.length) * 20),
+        });
+        await db.registerFileURL(file.name, `${DATA_BASE_URL}/${file.name}`, duckdb.DuckDBDataProtocol.HTTP, false);
       }
 
       const partyTagsValues = await getAllPartyTags()
@@ -383,23 +390,22 @@ async function initDuckDB(): Promise<void> {
       `);
 
       await connection.query(`
-        CREATE VIEW IF NOT EXISTS contributions AS
-        SELECT *,
-          contribution_id as id
-        FROM read_parquet('contributions_2020.parquet');
-      `);
-
-      await connection.query(`
-        CREATE VIEW IF NOT EXISTS expenditures AS
-        SELECT *,
-          expenditure_id as id
-        FROM read_parquet('expenditures.parquet');
-      `);
-
-      await connection.query(`
         CREATE VIEW IF NOT EXISTS reports AS
         SELECT * FROM read_parquet('reports.parquet');
       `);
+
+      availableParquetFiles = new Set(parquetFiles.map(file => file.name));
+      // Keep the optional/lazy tables out of startup. Creating a Parquet view
+      // causes this DuckDB-WASM build to inspect the complete remote file;
+      // defer those views until the corresponding feature is actually used.
+      for (const [viewName, fileName] of Object.entries({
+        loans: 'loans.parquet',
+        candidate_links: 'candidate_links.parquet',
+      })) {
+        if (availableParquetFiles.has(fileName)) {
+          await connection.query(`CREATE VIEW IF NOT EXISTS ${viewName} AS SELECT * FROM read_parquet('${fileName}');`);
+        }
+      }
 
       initialized = true;
       setProgress({ status: 'ready' });
@@ -415,17 +421,57 @@ async function initDuckDB(): Promise<void> {
   return initPromise;
 }
 
+async function ensureParquetView(viewName: string, fileName: string): Promise<boolean> {
+  await initDuckDB();
+  if (!connection || !availableParquetFiles.has(fileName)) return false;
+  if (!createdLazyViews.has(viewName)) {
+    const pending = lazyViewPromises.get(viewName);
+    if (pending) return pending;
+    const create = (async () => {
+      const projection = viewName === 'contributions'
+        ? 'SELECT *, contribution_id AS id'
+        : viewName === 'expenditures'
+          ? 'SELECT *, expenditure_id AS id'
+          : 'SELECT *';
+      await connection!.query(`CREATE VIEW IF NOT EXISTS ${viewName} AS ${projection} FROM read_parquet('${fileName}');`);
+      createdLazyViews.add(viewName);
+      return true;
+    })();
+    lazyViewPromises.set(viewName, create);
+    return create;
+  }
+  return true;
+}
+
 // Execute a query and return results
 export async function query<T = Record<string, unknown>>(sql: string): Promise<T[]> {
   await initDuckDB();
   if (!connection) throw new Error('DuckDB connection not initialized');
 
+  // Main transaction tables are deliberately opened only when a feature
+  // actually asks for them. This prevents startup from reading 500+ MB of
+  // remote Parquet just to create a view.
+  if (/\bcontributions\b/.test(sql)) await ensureParquetView('contributions', 'contributions_2020.parquet');
+  if (/\bexpenditures\b/.test(sql)) await ensureParquetView('expenditures', 'expenditures.parquet');
+  if (/\bpre2020_contributions\b/.test(sql)) await ensureParquetView('pre2020_contributions', 'pre2020_contributions.parquet');
+
   const result = await connection.query(sql);
   return result.toArray().map(row => row.toJSON() as T);
 }
 
-// Cache management exports
-export { clearParquetCache as clearCache, getCacheInfo };
+export function formatBytes(bytes: number): string {
+  if (!bytes) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${parseFloat((bytes / (1024 ** index)).toFixed(1))} ${units[index]}`;
+}
+
+// Kept for compatibility with the existing loader controls. HTTP ranges do
+// not create a full-file browser cache, so there is nothing to clear.
+export async function clearCache(): Promise<void> {}
+export async function getCacheInfo(): Promise<{ files: string[]; totalSize: number }> {
+  return { files: [], totalSize: 0 };
+}
 
 // Search filters interface
 export interface SearchFilters {
@@ -444,6 +490,7 @@ export interface SearchFilters {
   district?: string;
   filerId?: string;
   filerType?: string;
+  zipCode?: string;
 }
 
 export interface SortParams {
@@ -509,7 +556,13 @@ export async function searchContributions(
   const conditions: string[] = [];
 
   if (filters.query) {
-    conditions.push(`contains(lower(contributor_name), lower('${escapeSql(filters.query)}'))`);
+    const indexed = await contributorIndexRows(filters.query, filters.zipCode);
+    const sourceNames = indexSourceNames(indexed);
+    if (sourceNames.length > 0) {
+      conditions.push(`contributor_name IN (${sqlStringList(sourceNames)})`);
+    } else {
+      conditions.push(`contains(lower(contributor_name), lower('${escapeSql(filters.query)}'))`);
+    }
   }
   if (filters.dateFrom) {
     conditions.push(`date >= ${dateToInt(filters.dateFrom)}`);
@@ -529,6 +582,7 @@ export async function searchContributions(
   if (filters.filerId) {
     conditions.push(`filer_id = '${escapeSql(filters.filerId)}'`);
   }
+  if (filters.zipCode && !filters.query) conditions.push(`contributor_zip5 LIKE '${escapeSql(filters.zipCode)}%'`);
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
@@ -553,7 +607,7 @@ export async function searchContributions(
   `);
 
   return {
-    data,
+    data: await attachEntityFilerIds(data),
     count,
     page,
     pageSize,
@@ -674,6 +728,9 @@ export async function searchExpenditures(
   }
   if (filters.filerId) {
     conditions.push(`filer_id = '${escapeSql(filters.filerId)}'`);
+  }
+  if (filters.zipCode) {
+    conditions.push(`payee_zip5 LIKE '${escapeSql(filters.zipCode)}%'`);
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -875,6 +932,14 @@ export function formatDate(dateVal: string | number): string {
     day: 'numeric',
     year: 'numeric',
   });
+}
+
+/** Verified against TEC report 100775163 on 2026-11-29. */
+export function getTecReportUrl(reportId?: number | string, receivedDate?: number): string | null {
+  if (!reportId || !receivedDate) return null;
+  const year = String(receivedDate).slice(0, 4);
+  if (!/^\d{4}$/.test(year)) return null;
+  return `https://prd.tecprd.ethicsefile.com/public/cf/${year}/pdfs/ScrubbedReport_${encodeURIComponent(String(reportId))}.PDF`;
 }
 
 // Get timeline data for a filer (monthly aggregations)
@@ -1152,6 +1217,223 @@ async function cappedQuery<T>(
   return { data: rows.slice(0, cap), totalCount: Number(countResult[0]?.count || 0), capped: true };
 }
 
+export interface ContributorIndexRow {
+  normalized_name: string;
+  source_names_text?: string;
+  source_names?: string[];
+  middle_initial?: string;
+  contributor_zip5?: string;
+  contributor_city?: string;
+  contributor_state?: string;
+  contributor_type?: string;
+  gift_count: number;
+  total_amount: number;
+  first_date: number;
+  last_date: number;
+}
+
+export interface ContributorRecipientSummary {
+  filer_id: string;
+  filer_name: string;
+  party: string | null;
+  gifts: number;
+  total: number;
+  first_date: number;
+  last_date: number;
+}
+
+export interface ContributorPageData {
+  name: string;
+  zip: string;
+  transactions: Contribution[];
+  total: number;
+  giftCount: number;
+  firstDate: number | null;
+  lastDate: number | null;
+  recipients: ContributorRecipientSummary[];
+  yearly: { year: string; total: number }[];
+  variants: { employer: string; occupation: string; count: number }[];
+  payees: { target_name: string; target_city?: string; target_state?: string }[];
+  capped: boolean;
+}
+
+function sqlStringList(values: string[]): string {
+  return values.length ? values.map(value => `'${escapeSql(value)}'`).join(', ') : "''";
+}
+
+function indexSourceNames(rows: ContributorIndexRow[]): string[] {
+  return Array.from(new Set(rows.flatMap(row => {
+    if (row.source_names_text) return row.source_names_text.split('|||').filter(Boolean);
+    if (Array.isArray(row.source_names)) return row.source_names;
+    return typeof row.source_names === 'string' ? [row.source_names] : [];
+  }).filter(Boolean)));
+}
+
+async function contributorIndexRows(name: string, zip?: string, city?: string): Promise<ContributorIndexRow[]> {
+  if (!(await ensureParquetView('contributor_index', 'contributor_index.parquet'))) return [];
+  const conditions = [`normalized_name = '${escapeSql(normalizeDisplayName(name))}'`];
+  if (zip) conditions.push(`contributor_zip5 = '${escapeSql(zip)}'`);
+  if (city) conditions.push(`UPPER(contributor_city) = UPPER('${escapeSql(city)}')`);
+  try {
+    return await query<ContributorIndexRow>(`SELECT normalized_name, array_to_string(source_names, '|||') AS source_names_text, middle_initial,
+      contributor_zip5, contributor_city, contributor_state, contributor_type,
+      gift_count, total_amount, first_date, last_date
+      FROM contributor_index
+      WHERE ${conditions.join(' AND ')}`);
+  } catch {
+    // A pre-index schema can still serve the transaction search; this fallback
+    // is intentionally narrower and is used only when the index is absent.
+    return [];
+  }
+}
+
+async function attachEntityFilerIds(rows: Contribution[]): Promise<Contribution[]> {
+  const entityRows = rows.filter(row => row.contributor_type === 'ENTITY' && row.contributor_name);
+  if (!entityRows.length || !(await ensureParquetView('identity_links', 'identity_links.parquet'))) return rows;
+  const names = Array.from(new Set(entityRows.map(row => row.contributor_name).filter(Boolean))) as string[];
+  const links = await query<{ source_name: string; source_city?: string; source_state?: string; target_filer_id?: string }>(`
+    SELECT source_name, source_city, source_state, target_filer_id
+    FROM identity_links
+    WHERE link_type = 'entity_filer' AND source_name IN (${sqlStringList(names)})
+  `).catch(() => []);
+  const byKey = new Map<string, string>();
+  for (const link of links) {
+    if (link.target_filer_id) byKey.set(`${link.source_name}|${link.source_city || ''}|${link.source_state || ''}`, link.target_filer_id);
+  }
+  return rows.map(row => {
+    if (row.contributor_type !== 'ENTITY' || !row.contributor_name) return row;
+    const exact = byKey.get(`${row.contributor_name}|${row.contributor_city || ''}|${row.contributor_state || ''}`)
+      || byKey.get(`${row.contributor_name}||`);
+    return exact ? { ...row, entity_filer_id: exact } : row;
+  });
+}
+
+export async function getContributorPageData(
+  name: string,
+  zip?: string,
+  options: { city?: string; employer?: string; includePre2020?: boolean } = {},
+): Promise<ContributorPageData> {
+  await initDuckDB();
+  const rows = await contributorIndexRows(name, zip, options.city);
+  const sourceNames = indexSourceNames(rows);
+  const normalized = normalizeDisplayName(name);
+  const sourceCondition = sourceNames.length
+    ? `contributor_name IN (${sqlStringList(sourceNames)})`
+    : `UPPER(REGEXP_REPLACE(COALESCE(contributor_name, ''), '[^A-Z0-9]+', ' ', 'g')) = '${escapeSql(normalized)}'`;
+  const conditions = [sourceCondition];
+  if (zip) conditions.push(`contributor_zip5 = '${escapeSql(zip)}'`);
+  if (options.city) conditions.push(`UPPER(contributor_city) = UPPER('${escapeSql(options.city)}')`);
+  if (options.employer) conditions.push(`contains(lower(COALESCE(contributor_employer, '')), lower('${escapeSql(options.employer)}'))`);
+  const where = conditions.join(' AND ');
+  const tableSql = options.includePre2020
+    ? `(SELECT * FROM contributions UNION ALL SELECT * FROM pre2020_contributions)`
+    : 'contributions';
+  if (options.includePre2020 && !(await ensureParquetView('pre2020_contributions', 'pre2020_contributions.parquet'))) {
+    throw new Error('Pre-2020 records are not available in this data release.');
+  }
+
+  const stats = await query<{ total: number; gifts: number; first_date: number; last_date: number }>(`
+    SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS gifts, MIN(date) AS first_date, MAX(date) AS last_date
+    FROM ${tableSql} WHERE ${where}
+  `);
+  const recipients = await query<ContributorRecipientSummary>(`
+    SELECT c.filer_id, MAX(c.filer_name) AS filer_name, MAX(f.party) AS party,
+      COUNT(*) AS gifts, SUM(c.amount) AS total, MIN(c.date) AS first_date, MAX(c.date) AS last_date
+    FROM ${tableSql} c LEFT JOIN filers f ON c.filer_id = f.id
+    WHERE ${where}
+    GROUP BY c.filer_id ORDER BY total DESC
+  `);
+  const yearly = await query<{ year: string; total: number }>(`
+    SELECT SUBSTR(CAST(date AS VARCHAR), 1, 4) AS year, SUM(amount) AS total
+    FROM ${tableSql} WHERE ${where} GROUP BY year ORDER BY year
+  `);
+  const variants = await query<{ employer: string; occupation: string; count: number }>(`
+    SELECT COALESCE(NULLIF(TRIM(contributor_employer), ''), 'Not reported') AS employer,
+      COALESCE(NULLIF(TRIM(contributor_occupation), ''), 'Not reported') AS occupation,
+      COUNT(*) AS count FROM ${tableSql} WHERE ${where}
+    GROUP BY employer, occupation ORDER BY count DESC LIMIT 50
+  `);
+  const transactions = await query<Contribution>(`
+    SELECT * FROM ${tableSql} WHERE ${where} ORDER BY date DESC LIMIT ${DEFAULT_RESULT_CAP + 1}
+  `);
+  const capped = transactions.length > DEFAULT_RESULT_CAP;
+  await ensureParquetView('identity_links', 'identity_links.parquet');
+  const payees = await query<{ target_name: string; target_city?: string; target_state?: string }>(`
+    SELECT DISTINCT target_name, target_city, target_state FROM identity_links
+    WHERE link_type = 'contributor_payee'
+      AND source_name IN (${sqlStringList(sourceNames)})
+    ORDER BY target_name LIMIT 100
+  `).catch(() => []);
+
+  return {
+    name,
+    zip: zip || '',
+    transactions: await attachEntityFilerIds(transactions.slice(0, DEFAULT_RESULT_CAP)),
+    total: Number(stats[0]?.total || 0),
+    giftCount: Number(stats[0]?.gifts || 0),
+    firstDate: stats[0]?.first_date ? Number(stats[0].first_date) : null,
+    lastDate: stats[0]?.last_date ? Number(stats[0].last_date) : null,
+    recipients: recipients.map(row => ({ ...row, gifts: Number(row.gifts), total: Number(row.total) })),
+    yearly: yearly.map(row => ({ year: row.year, total: Number(row.total) })),
+    variants: variants.map(row => ({ ...row, count: Number(row.count) })),
+    payees,
+    capped,
+  };
+}
+
+export interface ExpenditureAddress {
+  expenditure_id: number;
+  payee_street_1?: string;
+  payee_street_2?: string;
+  payee_city?: string;
+  payee_state?: string;
+  payee_postal_code?: string;
+}
+
+export async function getExpenditureAddress(expenditureId: string | number): Promise<ExpenditureAddress | null> {
+  await initDuckDB();
+  if (!(await ensureParquetView('expenditure_addresses', 'expenditure_addresses.parquet'))) return null;
+  const rows = await query<ExpenditureAddress>(`
+    SELECT * FROM expenditure_addresses WHERE expenditure_id = ${Number(expenditureId)} LIMIT 1
+  `);
+  return rows[0] || null;
+}
+
+export interface Loan {
+  loan_id: number;
+  filer_id: string;
+  lender_name?: string;
+  date: number;
+  amount: number;
+  interest_rate?: number;
+  maturity_date?: number;
+  is_candidate_loan?: boolean;
+  description?: string;
+}
+
+export interface CandidateLink {
+  filer_id: string;
+  spender_name?: string;
+  beneficiary_candidate_id?: string;
+  beneficiary_name?: string;
+  date: number;
+  amount: number;
+  description?: string;
+}
+
+export async function getLoansForFiler(filerId: string): Promise<Loan[]> {
+  await initDuckDB();
+  return query<Loan>(`SELECT * FROM loans WHERE filer_id = '${escapeSql(filerId)}' ORDER BY date DESC`);
+}
+
+export async function getCandidateLinksForFiler(filerId: string): Promise<CandidateLink[]> {
+  await initDuckDB();
+  return query<CandidateLink>(`SELECT l.*, f.name AS spender_name
+    FROM candidate_links l LEFT JOIN filers f ON l.filer_id = f.id
+    WHERE l.beneficiary_candidate_id = '${escapeSql(filerId)}' OR l.beneficiary_filer_id = '${escapeSql(filerId)}'
+    ORDER BY l.date DESC`);
+}
+
 // Search contributions — full result set with SQL sorting
 export async function searchContributionsFull(
   filters: SearchFilters,
@@ -1163,7 +1445,11 @@ export async function searchContributionsFull(
   const conditions: string[] = [];
 
   if (filters.query) {
-    conditions.push(`contains(lower(contributor_name), lower('${escapeSql(filters.query)}'))`);
+    const indexed = await contributorIndexRows(filters.query, filters.zipCode);
+    const sourceNames = indexSourceNames(indexed);
+    conditions.push(sourceNames.length
+      ? `contributor_name IN (${sqlStringList(sourceNames)})`
+      : `contains(lower(contributor_name), lower('${escapeSql(filters.query)}'))`);
   }
   if (filters.dateFrom) {
     conditions.push(`date >= ${dateToInt(filters.dateFrom)}`);
@@ -1183,6 +1469,9 @@ export async function searchContributionsFull(
   if (filters.filerId) {
     conditions.push(`filer_id = '${escapeSql(filters.filerId)}'`);
   }
+  if (filters.zipCode && !filters.query) {
+    conditions.push(`contributor_zip5 LIKE '${escapeSql(filters.zipCode)}%'`);
+  }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
@@ -1193,7 +1482,8 @@ export async function searchContributionsFull(
     orderBy = `ORDER BY ${col} ${dir}`;
   }
 
-  return cappedQuery<Contribution>(`SELECT *`, `FROM contributions ${whereClause}`, orderBy, cap);
+  const result = await cappedQuery<Contribution>(`SELECT *`, `FROM contributions ${whereClause}`, orderBy, cap);
+  return { ...result, data: await attachEntityFilerIds(result.data) };
 }
 
 // Search filers — full result set with SQL sorting
@@ -1264,6 +1554,9 @@ export async function searchExpendituresFull(
   if (filters.filerId) {
     conditions.push(`${colPrefix}filer_id = '${escapeSql(filters.filerId)}'`);
   }
+  if (filters.zipCode) {
+    conditions.push(`${colPrefix}payee_zip5 LIKE '${escapeSql(filters.zipCode)}%'`);
+  }
   if (filters.filerName) {
     conditions.push(`contains(lower(${colPrefix}filer_name), lower('${escapeSql(filters.filerName)}'))`);
   }
@@ -1329,7 +1622,8 @@ export async function getContributionsForFilerFull(
     orderBy = `ORDER BY ${col} ${dir}`;
   }
 
-  return cappedQuery<Contribution>(`SELECT *`, `FROM contributions ${whereClause}`, orderBy, cap);
+  const result = await cappedQuery<Contribution>(`SELECT *`, `FROM contributions ${whereClause}`, orderBy, cap);
+  return { ...result, data: await attachEntityFilerIds(result.data) };
 }
 
 export async function getExpendituresForFilerFull(

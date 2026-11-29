@@ -83,7 +83,7 @@ const { title, description = "Search Texas campaign finance records from the Tex
               Take the tour
             </button>
             <p class="text-sm" id="data-freshness">
-              Records from 2020 to present
+              Records from 2020 to present · pre-2020 available on demand
             </p>
           </div>
         </div>
@@ -100,14 +100,15 @@ const { title, description = "Search Texas campaign finance records from the Tex
         const el = document.getElementById('data-freshness');
         if (!el) return;
         try {
-          const res = await fetch('https://tec-data.joshuaru.sh/manifest.json', { cache: 'no-store' });
+          const dataBaseUrl = (import.meta.env.PUBLIC_DATA_BASE_URL || 'https://tec-data.joshuaru.sh').replace(/\/$/, '');
+          const res = await fetch(`${dataBaseUrl}/manifest.json`, { cache: 'no-store' });
           if (!res.ok) return;
           const manifest = await res.json();
           const s = String(manifest.data_through ?? '');
           if (s.length !== 8) return;
           const through = new Date(+s.slice(0, 4), +s.slice(4, 6) - 1, +s.slice(6, 8));
           const throughText = through.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-          el.textContent = `Records from 2020 through ${throughText}`;
+          el.textContent = `Records from 2020 through ${throughText} · pre-2020 available on demand`;
           const builtAt = Date.parse(manifest.built_at);
           if (!Number.isNaN(builtAt) && Date.now() - builtAt > 4 * 86400000) {
             const warn = document.createElement('span');
