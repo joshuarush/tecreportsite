@@ -86,7 +86,7 @@ export default function DatabaseLoader({ children }: DatabaseLoaderProps) {
     if (progress.status === 'downloading' && progress.downloadedBytes && progress.totalBytes) {
       return `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}`;
     }
-    if (progress.cached) return 'Loading from local cache (no network)';
+    if (progress.cached) return 'Loading the cached search engine; current results still need a connection.';
     if (progress.status === 'loading-wasm') {
       return 'Setting up the in-browser SQL engine...';
     }
@@ -121,7 +121,7 @@ export default function DatabaseLoader({ children }: DatabaseLoaderProps) {
             strokeLinecap="round"
             strokeDasharray={`${2 * Math.PI * 40}`}
             strokeDashoffset={`${2 * Math.PI * 40 * (1 - (progress.totalProgress || 0) / 100)}`}
-            className="transition-all duration-300"
+            className="transition-[stroke-dashoffset] duration-300"
           />
         </svg>
         {/* Percentage text */}
@@ -151,7 +151,7 @@ export default function DatabaseLoader({ children }: DatabaseLoaderProps) {
           </div>
           <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
             <div
-              className="h-full bg-texas-blue transition-all duration-150"
+              className="h-full bg-texas-blue transition-[width] duration-150"
               style={{ width: `${progress.fileProgress}%` }}
             />
           </div>

@@ -15,6 +15,14 @@ interface Props {
   initialZip: string;
 }
 
+const PARTY_LABELS: Record<string, string> = {
+  DEMOCRAT: 'Democrat',
+  REPUBLICAN: 'Republican',
+  LIBERTARIAN: 'Libertarian',
+  GREEN: 'Green',
+  INDEPENDENT: 'Independent',
+};
+
 const columns: Column<Contribution>[] = [
   {
     key: 'contributor_name',
@@ -32,12 +40,12 @@ const columns: Column<Contribution>[] = [
     header: 'Recipient',
     render: row => <a className="text-texas-blue hover:text-blue-700" href={`/candidate?id=${row.filer_id}`}>{row.filer_name || row.filer_id}</a>,
   },
-  { key: 'amount', header: 'Amount', align: 'right', render: row => <span className="font-medium text-green-700">{formatCurrency(row.amount)}</span> },
+  { key: 'amount', header: 'Amount', align: 'right', render: row => <span className="font-medium text-slate-900 tabular-nums">{formatCurrency(row.amount)}</span> },
   { key: 'date', header: 'Date', render: row => <span className="text-slate-600">{formatDate(row.date)}</span> },
   {
     key: 'report_id',
     header: 'Source',
-    render: row => row.report_id ? <a className="text-xs text-texas-blue hover:text-blue-700" target="_blank" rel="noreferrer" href={getTecReportUrl(row.report_id ?? undefined, row.received_date ? Number(row.received_date) : undefined) || undefined}>Report {row.report_id}</a> : <span>—</span>,
+    render: row => row.report_id ? <a className="filing-tag hover:bg-slate-200" target="_blank" rel="noreferrer" href={getTecReportUrl(row.report_id ?? undefined, row.received_date ? Number(row.received_date) : undefined) || undefined}>Report {row.report_id}</a> : <span>—</span>,
   },
 ];
 
@@ -110,7 +118,7 @@ export default function ContributorPage({ initialName, initialZip }: Props) {
       ) : (
         <div className="space-y-6">
           <header>
-            <p className="text-sm font-medium uppercase tracking-wide text-slate-500">Contributor records</p>
+            <p className="text-sm font-medium text-slate-500">Contributor records</p>
             <h1 className="mt-1 text-3xl font-bold text-slate-900">Contributions from records matching {name} {zip && `in ${zip}`}</h1>
             <p className="mt-2 max-w-3xl text-slate-600">These are records matching the reported name and location. They may represent more than one person.</p>
           </header>
@@ -132,17 +140,17 @@ export default function ContributorPage({ initialName, initialZip }: Props) {
           {data && !loading && <>
             {!includeConduits && data.excludedConduitGifts > 0 && <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Excludes {data.excludedConduitGifts.toLocaleString()} gifts to ActBlue Texas, which passes contributions through to candidates who report them again. <button type="button" className="font-semibold underline" onClick={() => setIncludeConduits(true)}>Include them</button></div>}
             <div className="grid gap-4 md:grid-cols-4">
-              {[['Total', formatCurrency(data.total)], ['Gifts', data.giftCount.toLocaleString()], ['First reported', data.firstDate ? formatDate(data.firstDate) : '—'], ['Last reported', data.lastDate ? formatDate(data.lastDate) : '—']].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-200 bg-white p-5"><p className="text-sm text-slate-500">{label}</p><p className="mt-1 text-xl font-bold text-slate-900">{value}</p></div>)}
+              {[['Total', formatCurrency(data.total)], ['Gifts', data.giftCount.toLocaleString()], ['First reported', data.firstDate ? formatDate(data.firstDate) : '—'], ['Last reported', data.lastDate ? formatDate(data.lastDate) : '—']].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-200 bg-white p-5"><p className="text-sm text-slate-500">{label}</p><p className="mt-1 text-xl font-bold text-slate-900 tabular-nums">{value}</p></div>)}
             </div>
 
             {groups.length > 1 && <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">Middle-initial variants are shown as separate sections so records with different initials are not silently merged.</div>}
 
             <div className="grid gap-6 lg:grid-cols-2">
-              <section className="rounded-xl border border-slate-200 bg-white p-5"><h2 className="text-lg font-semibold text-slate-900">Yearly totals</h2><div className="mt-4 space-y-3">{data.yearly.map(point => <div key={point.year} className="grid grid-cols-[4rem_1fr_6rem] items-center gap-3 text-sm"><span className="text-slate-600">{point.year}</span><div className="h-3 rounded-full bg-slate-100"><div className="h-3 rounded-full bg-green-600" style={{ width: chartWidth(point.total, maxYear) }} /></div><span className="text-right font-medium">{formatCurrency(point.total)}</span></div>)}</div></section>
+              <section className="rounded-xl border border-slate-200 bg-white p-5"><h2 className="text-lg font-semibold text-slate-900">Yearly totals</h2><div className="mt-4 space-y-3">{data.yearly.map(point => <div key={point.year} className="grid grid-cols-[4rem_1fr_6rem] items-center gap-3 text-sm"><span className="text-slate-600">{point.year}</span><div className="h-3 rounded-full bg-slate-100"><div className="h-3 rounded-full bg-texas-blue" style={{ width: chartWidth(point.total, maxYear) }} /></div><span className="text-right font-medium">{formatCurrency(point.total)}</span></div>)}</div></section>
               <section className="rounded-xl border border-slate-200 bg-white p-5"><h2 className="text-lg font-semibold text-slate-900">Employer and occupation variants</h2><div className="mt-4 space-y-2 text-sm">{data.variants.map(variant => <div key={`${variant.employer}-${variant.occupation}`} className="flex justify-between gap-3 border-b border-slate-100 pb-2"><span><strong>{variant.employer}</strong><span className="text-slate-500"> · {variant.occupation}</span></span><span className="text-slate-500">{variant.count.toLocaleString()}</span></div>)}</div></section>
             </div>
 
-            <section className="rounded-xl border border-slate-200 bg-white p-5"><h2 className="text-lg font-semibold text-slate-900">Recipients</h2><div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Recipient</th><th className="px-3 py-2">Party</th><th className="px-3 py-2 text-right">Gifts</th><th className="px-3 py-2 text-right">Total</th><th className="px-3 py-2">Dates</th></tr></thead><tbody>{data.recipients.map(row => <tr key={row.filer_id} className="border-b border-slate-100"><td className="px-3 py-2"><a className="text-texas-blue hover:text-blue-700" href={`/candidate?id=${row.filer_id}`}>{row.filer_name || row.filer_id}</a></td><td className="px-3 py-2">{row.party || 'Unknown'}</td><td className="px-3 py-2 text-right">{row.gifts.toLocaleString()}</td><td className="px-3 py-2 text-right">{formatCurrency(row.total)}</td><td className="px-3 py-2 text-slate-600">{formatDate(row.first_date)} – {formatDate(row.last_date)}</td></tr>)}</tbody></table></div></section>
+            <section className="rounded-xl border border-slate-200 bg-white p-5"><h2 className="text-lg font-semibold text-slate-900">Recipients</h2><div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-sm text-slate-500"><tr><th className="px-3 py-2">Recipient</th><th className="px-3 py-2">Party</th><th className="px-3 py-2 text-right">Gifts</th><th className="px-3 py-2 text-right">Total</th><th className="px-3 py-2">Dates</th></tr></thead><tbody>{data.recipients.map(row => <tr key={row.filer_id} className="border-b border-slate-100"><td className="px-3 py-2"><a className="text-texas-blue hover:text-blue-700" href={`/candidate?id=${row.filer_id}`}>{row.filer_name || row.filer_id}</a></td><td className="px-3 py-2"><span className="inline-flex items-center gap-1.5"><span className="h-1.5 w-1.5 rounded-full bg-slate-400" aria-hidden="true" />{PARTY_LABELS[row.party || ''] || 'Untagged'}</span></td><td className="px-3 py-2 text-right tabular-nums">{row.gifts.toLocaleString()}</td><td className="px-3 py-2 text-right tabular-nums text-slate-900">{formatCurrency(row.total)}</td><td className="px-3 py-2 text-slate-600">{formatDate(row.first_date)} – {formatDate(row.last_date)}</td></tr>)}</tbody></table></div></section>
 
             {data.payees.length > 0 && <section className="rounded-xl border border-slate-200 bg-white p-5"><h2 className="text-lg font-semibold text-slate-900">Also paid by campaigns</h2><p className="mt-1 text-sm text-slate-600">Exact-name, compatible-location matches in campaign expenditures.</p><ul className="mt-3 grid gap-2 md:grid-cols-2">{data.payees.map(payee => <li key={`${payee.target_name}-${payee.target_city}-${payee.target_state}`} className="rounded-lg bg-slate-50 px-3 py-2 text-sm">{payee.target_name}<span className="text-slate-500">{payee.target_city ? ` · ${payee.target_city}` : ''}{payee.target_state ? `, ${payee.target_state}` : ''}</span></li>)}</ul></section>}
 

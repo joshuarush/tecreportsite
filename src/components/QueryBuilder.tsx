@@ -263,7 +263,7 @@ export default function QueryBuilder() {
         });
       }
       if (aggregation.metrics.includes('sum')) {
-        cols.push({ key: '_sum', header: 'Total Amount', align: 'right', render: (row: any) => <span className="font-medium text-green-700">{formatCurrency(row._sum)}</span> });
+        cols.push({ key: '_sum', header: 'Total Amount', align: 'right', render: (row: any) => <span className="font-medium text-slate-900 tabular-nums">{formatCurrency(row._sum)}</span> });
       }
       if (aggregation.metrics.includes('count')) {
         cols.push({ key: '_count', header: 'Count', align: 'right', render: (row: any) => <span>{row._count?.toLocaleString()}</span> });
@@ -289,7 +289,7 @@ export default function QueryBuilder() {
         header: fields.find(f => f.value === key)?.label || key,
         render: (row: any) => {
           const val = row[key];
-          if (key === 'amount') return <span className="font-medium text-green-700">{formatCurrency(val)}</span>;
+          if (key === 'amount') return <span className="font-medium text-slate-900 tabular-nums">{formatCurrency(val)}</span>;
           if (key.includes('date') && val) return <span className="text-slate-600">{formatDate(val)}</span>;
           return <span className="text-slate-900">{val?.toString() || '—'}</span>;
         },
@@ -462,7 +462,7 @@ export default function QueryBuilder() {
     <DatabaseLoader>
     <div className="space-y-6">
       {/* Advanced Header */}
-      <div className="bg-gradient-to-r from-texas-blue to-blue-900 text-white rounded-xl p-6">
+      <div className="bg-texas-blue text-white rounded-xl p-6">
         <h1 className="text-2xl font-bold mb-2">Advanced</h1>
         <p className="text-blue-200">
           Build complex, multi-condition queries with boolean logic to analyze campaign finance data
@@ -566,7 +566,7 @@ export default function QueryBuilder() {
                             }}
                             className="w-3 h-3"
                           />
-                          <span className="text-sm uppercase">{metric}</span>
+                          <span className="text-sm">{metric}</span>
                         </label>
                       ))}
                     </div>

@@ -33,7 +33,7 @@ export default function CandidatePageWrapper() {
 
   if (!filerId) {
     return (
-      <div className="bg-white rounded-xl border border-slate-200 p-8 animate-pulse">
+      <div className="bg-white rounded-xl border border-slate-200 p-8">
         <div className="h-8 bg-slate-200 rounded w-1/3 mb-4"></div>
         <div className="h-4 bg-slate-200 rounded w-1/4"></div>
       </div>

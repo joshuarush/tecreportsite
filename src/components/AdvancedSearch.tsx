@@ -223,7 +223,7 @@ const CONTRIBUTION_COLUMNS: Column<Contribution>[] = [
     key: 'amount',
     header: 'Amount',
     align: 'right',
-    render: (row) => <span className="font-medium text-green-700 text-sm">{formatCurrency(row.amount)}</span>,
+    render: (row) => <span className="font-medium text-slate-900 text-sm tabular-nums">{formatCurrency(row.amount)}</span>,
   },
   {
     key: 'date',
@@ -272,7 +272,7 @@ const EXPENDITURE_COLUMNS: Column<Expenditure>[] = [
     key: 'amount',
     header: 'Amount',
     align: 'right',
-    render: (row) => <span className="font-medium text-texas-red text-sm">{formatCurrency(row.amount)}</span>,
+    render: (row) => <span className="font-medium text-slate-900 text-sm tabular-nums">{formatCurrency(row.amount)}</span>,
   },
   {
     key: 'date',
@@ -310,7 +310,7 @@ const AGGREGATED_COLUMNS: Column<AggregatedDonor>[] = [
     key: 'total_amount',
     header: 'Total Amount',
     align: 'right',
-    render: (row) => <span className="font-medium text-green-700 text-sm">{formatCurrency(row.total_amount)}</span>,
+    render: (row) => <span className="font-medium text-slate-900 text-sm tabular-nums">{formatCurrency(row.total_amount)}</span>,
   },
   {
     key: 'avg_amount',
@@ -692,11 +692,9 @@ export default function AdvancedSearch() {
   const SectionHeader = ({
     title,
     section,
-    icon,
   }: {
     title: string;
     section: keyof typeof expandedSections;
-    icon: string;
   }) => (
     <button
       type="button"
@@ -704,7 +702,7 @@ export default function AdvancedSearch() {
       className="flex items-center justify-between w-full px-4 py-3 text-left font-semibold text-slate-900 bg-slate-50 hover:bg-slate-100 rounded-lg transition-colors"
     >
       <span className="flex items-center gap-2">
-        <span className="text-lg">{icon}</span>
+        <span className="h-2 w-2 rounded-full bg-texas-blue" aria-hidden="true" />
         {title}
       </span>
       <svg
@@ -732,7 +730,7 @@ export default function AdvancedSearch() {
           <div className="p-4 space-y-4">
             {/* Transaction Type */}
             <div>
-              <SectionHeader title="Transaction Type" section="transaction" icon="📊" />
+              <SectionHeader title="Transaction type" section="transaction" />
               {expandedSections.transaction && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div className="inline-flex w-full rounded-lg border border-slate-200 bg-slate-50 p-1">
@@ -764,7 +762,7 @@ export default function AdvancedSearch() {
 
             {/* Name Search */}
             <div>
-              <SectionHeader title="Name Search" section="name" icon="👤" />
+                <SectionHeader title="Name search" section="name" />
               {expandedSections.name && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div>
@@ -788,7 +786,7 @@ export default function AdvancedSearch() {
 
             {/* Amount Range */}
             <div>
-              <SectionHeader title="Amount Range" section="amount" icon="💰" />
+                <SectionHeader title="Amount range" section="amount" />
               {expandedSections.amount && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div className="grid grid-cols-2 gap-3">
@@ -813,7 +811,7 @@ export default function AdvancedSearch() {
 
             {/* Date Range */}
             <div>
-              <SectionHeader title="Date Range" section="date" icon="📅" />
+                <SectionHeader title="Date range" section="date" />
               {expandedSections.date && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div className="grid grid-cols-2 gap-3">
@@ -839,7 +837,7 @@ export default function AdvancedSearch() {
 
             {/* Location Filters */}
             <div>
-              <SectionHeader title="Location" section="location" icon="📍" />
+                <SectionHeader title="Location" section="location" />
               {expandedSections.location && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div>
@@ -884,7 +882,7 @@ export default function AdvancedSearch() {
             {/* Contributor Details */}
             {filters.transactionType !== 'expenditures' && (
               <div>
-                <SectionHeader title="Contributor Details" section="contributor" icon="🏢" />
+                <SectionHeader title="Contributor details" section="contributor" />
                 {expandedSections.contributor && (
                   <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                     <div>
@@ -913,7 +911,7 @@ export default function AdvancedSearch() {
 
             {/* Filer Filters */}
             <div>
-              <SectionHeader title="Recipient/Filer" section="filer" icon="🏛️" />
+                <SectionHeader title="Recipient/filer" section="filer" />
               {expandedSections.filer && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div>
@@ -945,7 +943,7 @@ export default function AdvancedSearch() {
             {/* Expenditure-specific filters */}
             {filters.transactionType === 'expenditures' && (
               <div>
-                <SectionHeader title="Expenditure Details" section="expenditure" icon="💸" />
+                <SectionHeader title="Expenditure details" section="expenditure" />
                 {expandedSections.expenditure && (
                   <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                     <div>
@@ -962,7 +960,7 @@ export default function AdvancedSearch() {
             {/* Aggregation */}
             {filters.transactionType === 'contributions' && (
               <div>
-                <SectionHeader title="Group & Aggregate" section="aggregation" icon="📈" />
+                <SectionHeader title="Group and aggregate" section="aggregation" />
                 {expandedSections.aggregation && (
                   <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                     <div className="flex items-center gap-3">

@@ -58,7 +58,7 @@ function LoadingRows({ cols }: { cols: number }) {
   return (
     <>
       {Array.from({ length: 5 }).map((_, rowIdx) => (
-        <tr key={rowIdx} className="animate-pulse">
+        <tr key={rowIdx}>
           {Array.from({ length: cols }).map((_, colIdx) => (
             <td key={colIdx} className="px-4 py-3">
               <div className="h-4 bg-slate-200 rounded w-3/4"></div>
@@ -170,14 +170,15 @@ export default function DataTable<T>({
       </div>
 
       {/* Scrollable table container */}
-      <div className="overflow-auto" style={{ maxHeight }}>
-        <table className="w-full">
+      <div className="data-table-scroll overflow-auto" style={{ maxHeight }}>
+        <table className="w-full min-w-[720px]">
           <thead className="bg-slate-50 sticky top-0 z-10">
             <tr className="border-b border-slate-200 text-left">
-              {visibleColumns.map(col => {
+              {visibleColumns.map((col, columnIndex) => {
                 const isActive = sortState?.column === col.key;
                 const cellClass = [
                   'px-3 sm:px-4 py-3 text-sm font-semibold text-slate-900 whitespace-nowrap transition-colors',
+                  columnIndex === 0 ? 'data-table-first-column' : '',
                   col.sortable !== false ? 'cursor-pointer hover:bg-slate-100 select-none' : '',
                   col.align === 'right' ? 'text-right' : '',
                   col.hidden === 'mobile' ? 'hidden md:table-cell' : '',
@@ -220,9 +221,10 @@ export default function DataTable<T>({
               data.map(row => (
                 <Fragment key={rowKey(row)}>
                 <tr key={rowKey(row)} className="hover:bg-slate-50">
-                  {visibleColumns.map(col => {
+                  {visibleColumns.map((col, columnIndex) => {
                     const cellClass = [
                       'px-3 sm:px-4 py-3 text-sm',
+                      columnIndex === 0 ? 'data-table-first-column' : '',
                       col.align === 'right' ? 'text-right whitespace-nowrap' : '',
                       col.hidden === 'mobile' ? 'hidden md:table-cell' : '',
                     ].filter(Boolean).join(' ');

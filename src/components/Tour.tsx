@@ -103,12 +103,12 @@ function Route({ step, onJump }: { step: number; onJump: (step: number) => void 
           className="tour-coin absolute top-1/2 -translate-x-1/2 -translate-y-1/2"
           style={{ left: `${step >= 4 ? 100 : position * 50}%` }}
         >
-          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-texas-gold text-[13px] font-bold text-texas-blue shadow-[0_0_0_3px_rgba(212,168,75,0.25),0_4px_14px_rgba(0,0,0,0.35)]">
+          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-texas-gold text-[13px] font-bold text-texas-blue shadow-md">
             $
           </span>
         </div>
       </div>
-      <div className="relative h-4 text-[10px] font-semibold uppercase tracking-[0.14em]">
+      <div className="relative h-4 text-[10px] font-medium tracking-[0.02em]">
         {STOPS.map((stop, i) => {
           const lit = step >= 4 || (step > 0 && i <= position);
           return (
@@ -134,7 +134,7 @@ function Route({ step, onJump }: { step: number; onJump: (step: number) => void 
 
 function ExampleTag() {
   return (
-    <span className="rounded-full bg-slate-900/5 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+    <span className="rounded-md bg-slate-900/5 px-2 py-0.5 text-[10px] font-medium text-slate-500">
       Example
     </span>
   );
@@ -230,7 +230,7 @@ function MockProfile() {
           ['Cash on hand', '$212K', 'text-texas-blue'],
         ].map(([label, value, color]) => (
           <div key={label} className="rounded-lg bg-slate-50 px-2 py-2">
-            <div className="text-[10px] font-medium uppercase tracking-wide text-slate-500">{label}</div>
+            <div className="text-[10px] font-medium text-slate-500">{label}</div>
             <div className={`text-sm font-bold tabular-nums ${color}`}>{value}</div>
           </div>
         ))}
@@ -267,21 +267,16 @@ function MockProfile() {
 }
 
 // --------------------------------------------
-// Data readiness: the first search downloads the dataset; the tour can start
-// that download while people read.
+// Data readiness: the search engine can initialize while people read.
 // --------------------------------------------
 
 function DataPrep({
-  summary,
   state,
   onPrepare,
 }: {
-  summary: ManifestSummary | null;
   state: DataState;
   onPrepare: () => void;
 }) {
-  const size = summary ? `${Math.round(summary.bytes / 1e6)} MB` : 'about 285 MB';
-
   if (state.kind === 'ready') {
     return (
       <div className="flex items-center gap-3 rounded-xl border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-900">
@@ -292,7 +287,7 @@ function DataPrep({
             clipRule="evenodd"
           />
         </svg>
-        <span>Data is on your device. Searches run instantly, even offline.</span>
+        <span>The search engine is ready. Each search fetches only the records it needs.</span>
       </div>
     );
   }
@@ -302,7 +297,7 @@ function DataPrep({
       <div className="rounded-xl border border-slate-200 bg-white px-4 py-3">
         <div className="flex items-center justify-between text-sm">
           <span className="font-medium text-slate-800">
-            {state.cached ? 'Loading saved data…' : 'Downloading records…'}
+            {state.cached ? 'Loading the search engine…' : 'Preparing the search engine…'}
           </span>
           <span className="font-semibold tabular-nums text-texas-blue">{state.percent}%</span>
         </div>
@@ -312,7 +307,7 @@ function DataPrep({
             style={{ width: `${Math.max(state.percent, 3)}%` }}
           />
         </div>
-        <p className="mt-2 text-xs text-slate-500">Keep going. It finishes in the background.</p>
+        <p className="mt-2 text-xs text-slate-500">The first search reads only the data ranges it needs.</p>
       </div>
     );
   }
@@ -322,7 +317,7 @@ function DataPrep({
       <p className="text-sm text-slate-600">
         {state.kind === 'error'
           ? 'The download didn’t finish. You can try again, or it will retry on your first search.'
-          : `Your first search downloads ${size} once. After that, everything runs on your device.`}
+          : 'Each search fetches only the records it needs, about 3 MB for a typical profile. You need an internet connection.'}
       </p>
       <button
         type="button"
@@ -336,7 +331,7 @@ function DataPrep({
             clipRule="evenodd"
           />
         </svg>
-        {state.kind === 'error' ? 'Try again' : 'Download now while I read'}
+        {state.kind === 'error' ? 'Try again' : 'Prepare the search engine'}
       </button>
     </div>
   );
@@ -547,7 +542,7 @@ export default function Tour() {
   );
 
   const eyebrow = (text: string) => (
-    <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-texas-red">{text}</div>
+    <div className="mb-2 text-[11px] font-medium tracking-[0.02em] text-texas-red">{text}</div>
   );
 
   const lede = (text: React.ReactNode) => <p className="mt-3 text-[15px] leading-relaxed text-slate-600">{text}</p>;
@@ -569,7 +564,7 @@ export default function Tour() {
               ['Filers', summary ? compact(summary.filers) : '20K+'],
             ].map(([label, value]) => (
               <div key={label} className="px-2 py-3 text-center">
-                <dt className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">{label}</dt>
+                <dt className="text-[10px] font-medium text-slate-500">{label}</dt>
                 <dd className="tour-display mt-0.5 text-xl text-texas-blue tabular-nums">{value}</dd>
               </div>
             ))}
@@ -578,7 +573,7 @@ export default function Tour() {
             2020 to present{summary?.through ? `, updated through ${summary.through}` : ''}. Refreshed from TEC twice a day.
           </p>
           <div className="mt-4">
-            <DataPrep summary={summary} state={dataState} onPrepare={() => watchData(true)} />
+            <DataPrep state={dataState} onPrepare={() => watchData(true)} />
           </div>
         </>
       );
@@ -709,7 +704,7 @@ export default function Tour() {
                     setKind(stop.key);
                     inputRef.current?.focus();
                   }}
-                  className={`rounded-lg px-2 py-2 text-sm font-semibold transition-all ${
+                  className={`rounded-lg px-2 py-2 text-sm font-semibold transition-colors ${
                     kind === stop.key ? 'bg-white text-texas-blue shadow-sm' : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -775,10 +770,7 @@ export default function Tour() {
         <div className="tour-band relative shrink-0 bg-texas-blue pb-3 pt-2 text-white">
           <div className="mx-auto mb-1 h-1 w-10 rounded-full bg-white/25 sm:hidden" aria-hidden="true" />
           <div className="flex items-center justify-between px-4 pb-1">
-            <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.18em] text-blue-200">
-              <svg className="h-3 w-3 text-texas-gold" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M12 2l2.9 6.9 7.1.6-5.4 4.7 1.7 7-6.3-3.9-6.3 3.9 1.7-7L2 9.5l7.1-.6L12 2z" />
-              </svg>
+            <span className="text-[11px] font-medium tracking-[0.02em] text-blue-200">
               Follow the money
             </span>
             <button
@@ -820,7 +812,7 @@ export default function Tour() {
                   tabIndex={-1}
                   aria-hidden="true"
                   onClick={() => go(i)}
-                  className={`h-1.5 rounded-full transition-all duration-300 ${
+                  className={`h-1.5 rounded-full transition-[width,background-color] duration-300 ${
                     i === step ? 'w-6 bg-texas-blue' : i < step ? 'w-1.5 bg-texas-blue/40' : 'w-1.5 bg-slate-300'
                   }`}
                 />

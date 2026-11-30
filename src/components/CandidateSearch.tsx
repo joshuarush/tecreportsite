@@ -8,6 +8,14 @@ interface CandidateSearchProps {
   initialQuery?: string;
 }
 
+const PARTY_LABELS: Record<string, string> = {
+  DEMOCRAT: 'Democrat',
+  REPUBLICAN: 'Republican',
+  LIBERTARIAN: 'Libertarian',
+  GREEN: 'Green',
+  INDEPENDENT: 'Independent',
+};
+
 const COLUMNS: Column<Filer>[] = [
   {
     key: 'name',
@@ -47,7 +55,8 @@ const COLUMNS: Column<Filer>[] = [
                 : 'bg-slate-100 text-slate-800'
           }`}
         >
-          {row.party}
+          <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
+          {PARTY_LABELS[row.party] || 'Untagged'}
         </span>
       ) : null,
   },

@@ -32,8 +32,20 @@ interface TopDonor {
   count: number;
 }
 
-type DatePreset = 'all' | '2025' | '2024' | '2023' | '2022' | 'custom';
+type DatePreset = 'all' | 'custom' | string;
 type TransactionTab = 'contributions' | 'expenditures' | 'ledger';
+
+const PARTY_LABELS: Record<string, string> = {
+  DEMOCRAT: 'Democrat',
+  REPUBLICAN: 'Republican',
+  LIBERTARIAN: 'Libertarian',
+  GREEN: 'Green',
+  INDEPENDENT: 'Independent',
+};
+
+function partyLabel(party: string): string {
+  return PARTY_LABELS[party] || 'Untagged';
+}
 
 function ExpenditureDetails({ expenditureId }: { expenditureId: string }) {
   const [address, setAddress] = useState<ExpenditureAddress | null>(null);
@@ -93,16 +105,11 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   // Party tagging
   const [partyTag, setPartyTag] = useState<PartyTag | null>(null);
 
-  const getDateRange = useCallback((): { from?: string; to?: string } => {
-    switch (datePreset) {
-      case '2025':
-        return { from: '2025-01-01', to: '2025-12-31' };
-      case '2024':
-        return { from: '2024-01-01', to: '2024-12-31' };
-      case '2023':
-        return { from: '2023-01-01', to: '2023-12-31' };
-      case '2022':
-        return { from: '2022-01-01', to: '2022-12-31' };
+  const getDateRange = useCallback((preset: DatePreset = datePreset): { from?: string; to?: string } => {
+    if (/^\d{4}$/.test(preset)) {
+      return { from: `${preset}-01-01`, to: `${preset}-12-31` };
+    }
+    switch (preset) {
       case 'custom':
         return {
           from: customDateFrom || undefined,
@@ -112,6 +119,9 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
         return {};
     }
   }, [datePreset, customDateFrom, customDateTo]);
+
+  const latestYear = dataDateRange.latest ? Math.floor(dataDateRange.latest / 10000) : new Date().getFullYear();
+  const yearPresets = Array.from({ length: 4 }, (_, index) => String(latestYear - index));
 
   // Load filer info and latest report (doesn't change with date filter)
   useEffect(() => {
@@ -192,13 +202,13 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   }, [filerId]);
 
   // Load profile summaries first; itemized transaction files are loaded on demand.
-  const applyFilters = useCallback(async () => {
+  const applyFilters = useCallback(async (presetOverride?: DatePreset) => {
     if (!filer) return;
 
     setFilterLoading(true);
 
     try {
-      const { from, to } = getDateRange();
+      const { from, to } = getDateRange(presetOverride);
 
       const [stats, donors] = await Promise.all([
         getFilerStatsFiltered(filerId, from, to),
@@ -219,6 +229,11 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
       setFilterLoading(false);
     }
   }, [filer, filerId, getDateRange, transactionsLoaded, loadTransactions]);
+
+  const handlePresetChange = useCallback((preset: DatePreset) => {
+    setDatePreset(preset);
+    if (preset !== 'custom') void applyFilters(preset);
+  }, [applyFilters]);
 
   // Load initial data when filer is loaded (with default "all" filter)
   useEffect(() => {
@@ -399,7 +414,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   if (loading) {
     return (
       <div className="space-y-6">
-        <div className="bg-white rounded-xl border border-slate-200 p-8 animate-pulse">
+        <div className="bg-white rounded-xl border border-slate-200 p-8">
           <div className="h-8 bg-slate-200 rounded w-1/3 mb-4"></div>
           <div className="h-4 bg-slate-200 rounded w-1/4 mb-8"></div>
           <div className="grid grid-cols-3 gap-6">
@@ -446,7 +461,8 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
                           : 'bg-slate-100 text-slate-800'
                     }`}
                   >
-                    {displayParty}
+                    <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
+                    {partyLabel(displayParty)}
                     {isUserTagged && (
                       <span className="text-[10px] opacity-70" title="Tagged by community">
                         (community)
@@ -464,7 +480,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
             </div>
             <div className="text-right">
               <p className="text-sm text-slate-500">Filer ID</p>
-              <p className="text-sm font-mono text-slate-700">{filer.id}</p>
+              <p className="filing-tag mt-1">{filer.id}</p>
             </div>
           </div>
 
@@ -487,11 +503,11 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
               <div className="grid grid-cols-2 md:grid-cols-4 gap-6">
                 <div>
                   <p className="text-sm text-slate-500 mb-1">Raised (this period)</p>
-                  <p className="text-xl font-bold text-green-700">{formatCurrency(latestReport.totalContributions)}</p>
+                  <p className="text-xl font-semibold text-slate-900 tabular-nums">{formatCurrency(latestReport.totalContributions)}</p>
                 </div>
                 <div>
                   <p className="text-sm text-slate-500 mb-1">Spent (this period)</p>
-                  <p className="text-xl font-bold text-texas-red">{formatCurrency(latestReport.totalExpenditures)}</p>
+                  <p className="text-xl font-semibold text-slate-900 tabular-nums">{formatCurrency(latestReport.totalExpenditures)}</p>
                 </div>
                 <div>
                   <p className="text-sm text-slate-500 mb-1">Cash on Hand</p>
@@ -516,19 +532,19 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
           {/* Date Filter */}
           <div className="mt-6 pt-6 border-t border-slate-200">
             <div className="flex flex-wrap items-center gap-3">
-              <span className="text-sm font-medium text-slate-700">Filter Data:</span>
+              <span className="text-sm font-medium text-slate-700">Filter data</span>
               <div className="flex flex-wrap gap-2">
-                {(['all', '2025', '2024', '2023', '2022', 'custom'] as DatePreset[]).map((preset) => (
+                {(['all', ...yearPresets, 'custom'] as DatePreset[]).map((preset) => (
                   <button
                     key={preset}
-                    onClick={() => setDatePreset(preset)}
+                    onClick={() => handlePresetChange(preset)}
                     className={`px-3 py-1.5 text-sm rounded-lg transition-colors ${
                       datePreset === preset
                         ? 'bg-texas-blue text-white'
                         : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                     }`}
                   >
-                    {preset === 'all' ? 'All Time' : preset === 'custom' ? 'Custom' : preset}
+                    {preset === 'all' ? 'All time' : preset === 'custom' ? 'Custom range' : preset}
                   </button>
                 ))}
               </div>
@@ -551,37 +567,39 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
                   />
                 </div>
               )}
-              <button
-                onClick={applyFilters}
-                disabled={filterLoading}
-                className="px-4 py-1.5 text-sm font-medium bg-texas-blue text-white rounded-lg hover:bg-blue-900 disabled:opacity-50 transition-colors"
-              >
-                {filterLoading ? 'Loading...' : 'Apply Filters'}
-              </button>
+              {datePreset === 'custom' && (
+                <button
+                  onClick={() => void applyFilters()}
+                  disabled={filterLoading}
+                  className="px-4 py-1.5 text-sm font-medium bg-texas-blue text-white rounded-lg hover:bg-blue-900 disabled:opacity-50 transition-colors"
+                >
+                  {filterLoading ? 'Loading…' : 'Apply range'}
+                </button>
+              )}
             </div>
           </div>
 
           {/* Itemized Data Stats */}
           <div className="mt-6 pt-6 border-t border-slate-200">
             <div className="flex items-center gap-2 mb-4">
-              <h3 className="text-sm font-semibold text-slate-700">Itemized Records</h3>
+              <h3 className="text-sm font-semibold text-slate-700">Itemized records</h3>
               <span className="text-xs text-slate-500">({getDateRangeLabel()})</span>
             </div>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-6">
               <div>
-                <p className="text-sm text-slate-500 mb-1">Total Contributions</p>
-                <p className="text-xl font-bold text-green-700">{formatCurrency(totalContributions)}</p>
+                <p className="text-sm text-slate-500 mb-1">Total contributions</p>
+                <p className="text-xl font-semibold text-slate-900 tabular-nums">{formatCurrency(totalContributions)}</p>
               </div>
               <div>
-                <p className="text-sm text-slate-500 mb-1">Total Expenditures</p>
-                <p className="text-xl font-bold text-texas-red">{formatCurrency(totalExpended)}</p>
+                <p className="text-sm text-slate-500 mb-1">Total expenditures</p>
+                <p className="text-xl font-semibold text-slate-900 tabular-nums">{formatCurrency(totalExpended)}</p>
               </div>
               <div>
-                <p className="text-sm text-slate-500 mb-1"># of Contributions</p>
+                <p className="text-sm text-slate-500 mb-1">Contribution count</p>
                 <p className="text-xl font-bold text-slate-900">{contributionCount.toLocaleString()}</p>
               </div>
               <div>
-                <p className="text-sm text-slate-500 mb-1"># of Expenditures</p>
+                <p className="text-sm text-slate-500 mb-1">Expenditure count</p>
                 <p className="text-xl font-bold text-slate-900">{expenditureCount.toLocaleString()}</p>
               </div>
             </div>
@@ -607,30 +625,28 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
         ) : loans.length > 0 && (
           <section className="rounded-xl border border-slate-200 bg-white p-6">
             <h2 className="text-lg font-semibold text-slate-900">Loans</h2>
-            <div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Lender</th><th className="px-3 py-2">Date</th><th className="px-3 py-2 text-right">Amount</th><th className="px-3 py-2">Terms</th></tr></thead><tbody>{loans.map(loan => <tr key={loan.loan_id} className="border-b border-slate-100"><td className="px-3 py-2">{loan.lender_name || 'Unknown'} {loan.is_candidate_loan && <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">Candidate self-loan</span>}</td><td className="px-3 py-2">{formatDateInt(loan.date)}</td><td className="px-3 py-2 text-right font-medium">{formatCurrency(loan.amount)}</td><td className="px-3 py-2 text-slate-600">{loan.interest_rate != null ? `${loan.interest_rate}% interest` : 'Interest not reported'}{loan.maturity_date ? ` · matures ${formatDateInt(loan.maturity_date)}` : ''}</td></tr>)}</tbody></table></div>
+            <div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-sm text-slate-500"><tr><th className="px-3 py-2">Lender</th><th className="px-3 py-2">Date</th><th className="px-3 py-2 text-right">Amount</th><th className="px-3 py-2">Terms</th></tr></thead><tbody>{loans.map(loan => <tr key={loan.loan_id} className="border-b border-slate-100"><td className="px-3 py-2">{loan.lender_name || 'Unknown'} {loan.is_candidate_loan && <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">Candidate self-loan</span>}</td><td className="px-3 py-2">{formatDateInt(loan.date)}</td><td className="px-3 py-2 text-right font-medium tabular-nums">{formatCurrency(loan.amount)}</td><td className="px-3 py-2 text-slate-600">{loan.interest_rate != null ? `${loan.interest_rate}% interest` : 'Interest not reported'}{loan.maturity_date ? ` · matures ${formatDateInt(loan.maturity_date)}` : ''}</td></tr>)}</tbody></table></div>
           </section>
         )}
 
         {relatedRecordsLoaded && candidateLinks.length > 0 && (
           <section className="rounded-xl border border-slate-200 bg-white p-6">
             <h2 className="text-lg font-semibold text-slate-900">Spending by others for/against this candidate</h2>
-            <div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Spender</th><th className="px-3 py-2">Date</th><th className="px-3 py-2 text-right">Amount</th><th className="px-3 py-2">Description</th></tr></thead><tbody>{candidateLinks.map((link, index) => <tr key={`${link.filer_id}-${link.date}-${link.amount}-${index}`} className="border-b border-slate-100"><td className="px-3 py-2"><a className="text-texas-blue hover:text-blue-700" href={`/candidate?id=${link.filer_id}`}>{link.spender_name || link.filer_id}</a></td><td className="px-3 py-2">{formatDateInt(link.date)}</td><td className="px-3 py-2 text-right font-medium">{formatCurrency(link.amount)}</td><td className="px-3 py-2 text-slate-600">{link.description || '—'}</td></tr>)}</tbody></table></div>
+            <div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-sm text-slate-500"><tr><th className="px-3 py-2">Spender</th><th className="px-3 py-2">Date</th><th className="px-3 py-2 text-right">Amount</th><th className="px-3 py-2">Description</th></tr></thead><tbody>{candidateLinks.map((link, index) => <tr key={`${link.filer_id}-${link.date}-${link.amount}-${index}`} className="border-b border-slate-100"><td className="px-3 py-2"><a className="text-texas-blue hover:text-blue-700" href={`/candidate?id=${link.filer_id}`}>{link.spender_name || link.filer_id}</a></td><td className="px-3 py-2">{formatDateInt(link.date)}</td><td className="px-3 py-2 text-right font-medium tabular-nums">{formatCurrency(link.amount)}</td><td className="px-3 py-2 text-slate-600">{link.description || '—'}</td></tr>)}</tbody></table></div>
           </section>
         )}
 
         {/* Charts Row */}
-        <div className="grid md:grid-cols-2 gap-6">
+        <div className={reportHistoryLoaded ? 'grid gap-6 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]' : ''}>
           <TopDonorsChart donors={topDonors} />
-          {reportHistoryLoaded ? <ReportTimeline data={reportTimeline} title="Financial History (from reports)" /> : (
-            <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-600">Load report history above to see filed-period totals and cash on hand.</div>
-          )}
+          {reportHistoryLoaded && <ReportTimeline data={reportTimeline} title="Financial history from reports" />}
         </div>
 
         {/* Transaction Tables */}
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div className="p-6 border-b border-slate-200 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
             <h2 className="text-lg font-semibold text-slate-900">
-              Itemized Transactions
+              Itemized transactions
               {datePreset !== 'all' && (
                 <span className="text-sm font-normal text-slate-500 ml-2">
                   ({datePreset === 'custom' ? 'Custom range' : datePreset})
