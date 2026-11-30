@@ -29,6 +29,10 @@ export interface DataManifest {
     contributor_index?: number;
     payee_index?: number;
     identity_links?: number;
+    contributions_by_contributor?: number;
+    expenditures_by_payee?: number;
+    filer_summary?: number;
+    filer_top_contributors?: number;
   };
 }
 
@@ -48,6 +52,10 @@ const FALLBACK_PARQUET_FILES: ParquetFileEntry[] = [
   { name: 'contributor_index.parquet', size: 0 },
   { name: 'payee_index.parquet', size: 0 },
   { name: 'identity_links.parquet', size: 0 },
+  { name: 'contributions_by_contributor.parquet', size: 0 },
+  { name: 'expenditures_by_payee.parquet', size: 0 },
+  { name: 'filer_summary.parquet', size: 0 },
+  { name: 'filer_top_contributors.parquet', size: 0 },
 ];
 
 let manifestPromise: Promise<DataManifest | null> | null = null;
@@ -114,6 +122,7 @@ let db: duckdb.AsyncDuckDB | null = null;
 let connection: duckdb.AsyncDuckDBConnection | null = null;
 let initialized = false;
 let initPromise: Promise<void> | null = null;
+const queryPromises = new Map<string, Promise<unknown[]>>();
 let availableParquetFiles = new Set<string>();
 const createdLazyViews = new Set<string>();
 const lazyViewPromises = new Map<string, Promise<boolean>>();
@@ -197,6 +206,7 @@ export interface Filer {
   zip5?: string;
   postal_code?: string;
   status?: string;
+  is_conduit?: boolean;
 }
 
 export interface Contribution {
@@ -223,6 +233,8 @@ export interface Contribution {
   contributor_job_title?: string;
   in_kind?: boolean;
   entity_filer_id?: string;
+  via_conduit_filer?: boolean;
+  contributor_name_key?: string;
 }
 
 export interface Expenditure {
@@ -289,7 +301,10 @@ async function initDuckDB(): Promise<void> {
       console.log('Initializing DuckDB-WASM...');
 
       // Get the bundle from jsDelivr CDN
-      const JSDELIVR_BUNDLES = duckdb.getJsDelivrBundles();
+      const localAssetBase = (import.meta.env.PUBLIC_DUCKDB_ASSET_BASE_URL || '').replace(/\/$/, '');
+      const JSDELIVR_BUNDLES = localAssetBase
+        ? { mvp: { mainModule: `${localAssetBase}/duckdb-mvp.wasm`, mainWorker: `${localAssetBase}/duckdb-browser-mvp.worker.js` } }
+        : duckdb.getJsDelivrBundles();
       const bundle = await duckdb.selectBundle(JSDELIVR_BUNDLES);
 
       // Create worker
@@ -316,6 +331,9 @@ async function initDuckDB(): Promise<void> {
       });
 
       connection = await db.connect();
+      // DuckDB-WASM exposes the object cache in current releases. Keep this
+      // best-effort so older pinned runtimes still initialize.
+      await connection.query(`SET enable_object_cache=true`).catch(() => undefined);
 
       setProgress({ status: 'checking-cache' });
       console.log(`Registering range-backed parquet files from ${DATA_BASE_URL}...`);
@@ -343,7 +361,10 @@ async function initDuckDB(): Promise<void> {
           currentFile: file.name,
           totalProgress: 10 + Math.round(((i + 1) / parquetFiles.length) * 20),
         });
-        await db.registerFileURL(file.name, `${DATA_BASE_URL}/${file.name}`, duckdb.DuckDBDataProtocol.HTTP, false);
+        const versionedUrl = file.version
+          ? `${DATA_BASE_URL}/${file.name}?v=${encodeURIComponent(file.version.slice(0, 12))}`
+          : `${DATA_BASE_URL}/${file.name}`;
+        await db.registerFileURL(file.name, versionedUrl, duckdb.DuckDBDataProtocol.HTTP, false);
       }
 
       const partyTagsValues = await getAllPartyTags()
@@ -401,6 +422,8 @@ async function initDuckDB(): Promise<void> {
       for (const [viewName, fileName] of Object.entries({
         loans: 'loans.parquet',
         candidate_links: 'candidate_links.parquet',
+        filer_summary: 'filer_summary.parquet',
+        filer_top_contributors: 'filer_top_contributors.parquet',
       })) {
         if (availableParquetFiles.has(fileName)) {
           await connection.query(`CREATE VIEW IF NOT EXISTS ${viewName} AS SELECT * FROM read_parquet('${fileName}');`);
@@ -445,6 +468,18 @@ async function ensureParquetView(viewName: string, fileName: string): Promise<bo
 
 // Execute a query and return results
 export async function query<T = Record<string, unknown>>(sql: string): Promise<T[]> {
+  const existing = queryPromises.get(sql);
+  if (existing) return (await existing) as T[];
+  const pending = runQuery<T>(sql);
+  queryPromises.set(sql, pending as Promise<unknown[]>);
+  try {
+    return await pending;
+  } finally {
+    queryPromises.delete(sql);
+  }
+}
+
+async function runQuery<T = Record<string, unknown>>(sql: string): Promise<T[]> {
   await initDuckDB();
   if (!connection) throw new Error('DuckDB connection not initialized');
 
@@ -454,6 +489,8 @@ export async function query<T = Record<string, unknown>>(sql: string): Promise<T
   if (/\bcontributions\b/.test(sql)) await ensureParquetView('contributions', 'contributions_2020.parquet');
   if (/\bexpenditures\b/.test(sql)) await ensureParquetView('expenditures', 'expenditures.parquet');
   if (/\bpre2020_contributions\b/.test(sql)) await ensureParquetView('pre2020_contributions', 'pre2020_contributions.parquet');
+  if (/\bcontributions_by_contributor\b/.test(sql)) await ensureParquetView('contributions_by_contributor', 'contributions_by_contributor.parquet');
+  if (/\bexpenditures_by_payee\b/.test(sql)) await ensureParquetView('expenditures_by_payee', 'expenditures_by_payee.parquet');
 
   const result = await connection.query(sql);
   return result.toArray().map(row => row.toJSON() as T);
@@ -491,6 +528,7 @@ export interface SearchFilters {
   filerId?: string;
   filerType?: string;
   zipCode?: string;
+  includeConduits?: boolean;
 }
 
 export interface SortParams {
@@ -535,6 +573,10 @@ function escapeSql(str: string): string {
   return str.replace(/'/g, "''");
 }
 
+function conduitPredicate(includeConduits: boolean | undefined, alias = ''): string {
+  return includeConduits ? '' : `${alias ? `${alias}.` : ''}via_conduit_filer = false`;
+}
+
 // Valid sort columns for contributions
 const CONTRIBUTION_SORT_COLUMNS: Record<string, string> = {
   contributor_name: 'contributor_name',
@@ -554,11 +596,16 @@ export async function searchContributions(
   const { page, pageSize, sort } = pagination;
   const offset = (page - 1) * pageSize;
   const conditions: string[] = [];
+  const useContributorAccessFile = availableParquetFiles.has('contributions_by_contributor.parquet') && Boolean(filters.query || filters.zipCode);
+  const tableName = useContributorAccessFile ? 'contributions_by_contributor' : 'contributions';
 
   if (filters.query) {
     const indexed = await contributorIndexRows(filters.query, filters.zipCode);
     const sourceNames = indexSourceNames(indexed);
-    if (sourceNames.length > 0) {
+    const nameKeys = Array.from(new Set([normalizeDisplayName(filters.query), ...sourceNames.map(normalizeDisplayName)].filter(Boolean)));
+    if (useContributorAccessFile && nameKeys.length > 0) {
+      conditions.push(`contributor_name_key IN (${sqlStringList(nameKeys)})`);
+    } else if (sourceNames.length > 0) {
       conditions.push(`contributor_name IN (${sqlStringList(sourceNames)})`);
     } else {
       conditions.push(`contains(lower(contributor_name), lower('${escapeSql(filters.query)}'))`);
@@ -582,9 +629,12 @@ export async function searchContributions(
   if (filters.filerId) {
     conditions.push(`filer_id = '${escapeSql(filters.filerId)}'`);
   }
-  if (filters.zipCode && !filters.query) conditions.push(`contributor_zip5 LIKE '${escapeSql(filters.zipCode)}%'`);
+  const conduit = conduitPredicate(filters.includeConduits);
+  if (conduit) conditions.push(conduit);
+  if (filters.zipCode && !filters.query) conditions.push(`${useContributorAccessFile ? 'contributor_zip5' : 'contributor_zip5'} LIKE '${escapeSql(filters.zipCode)}%'`);
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const selectColumns = useContributorAccessFile ? '* EXCLUDE (contributor_name_key)' : '*';
 
   // Build ORDER BY clause - validate column name to prevent SQL injection
   let orderBy = 'ORDER BY date DESC';
@@ -595,12 +645,12 @@ export async function searchContributions(
   }
 
   const countResult = await query<{ count: number }>(`
-    SELECT COUNT(*) as count FROM contributions ${whereClause}
+    SELECT COUNT(*) as count FROM ${tableName} ${whereClause}
   `);
   const count = Number(countResult[0]?.count || 0);
 
   const data = await query<Contribution>(`
-    SELECT * FROM contributions
+    SELECT ${selectColumns} FROM ${tableName}
     ${whereClause}
     ${orderBy}
     LIMIT ${pageSize} OFFSET ${offset}
@@ -833,16 +883,18 @@ export async function getFilerById(filerId: string): Promise<{
 
   const filer = filers[0];
 
-  const contribStats = await query<{ total: number; count: number }>(`
-    SELECT COALESCE(SUM(amount), 0) as total, COUNT(*) as count
-    FROM contributions
+  const summary = await query<{ total: number; count: number; expenditures: number }>(`
+    SELECT COALESCE(SUM(contribution_total), 0) AS total,
+      COALESCE(SUM(contribution_count), 0) AS count,
+      COALESCE(SUM(expenditure_total), 0) AS expenditures
+    FROM filer_summary WHERE filer_id = '${escapeSql(filerId)}'
+  `).catch(() => []);
+  const contribStats = summary.length ? [{ total: summary[0].total, count: summary[0].count }] : await query<{ total: number; count: number }>(`
+    SELECT COALESCE(SUM(amount), 0) as total, COUNT(*) as count FROM contributions
     WHERE filer_id = '${escapeSql(filerId)}'
   `);
-
-  const expendStats = await query<{ total: number }>(`
-    SELECT COALESCE(SUM(amount), 0) as total
-    FROM expenditures
-    WHERE filer_id = '${escapeSql(filerId)}'
+  const expendStats = summary.length ? [{ total: summary[0].expenditures }] : await query<{ total: number }>(`
+    SELECT COALESCE(SUM(amount), 0) as total FROM expenditures WHERE filer_id = '${escapeSql(filerId)}'
   `);
 
   return {
@@ -859,6 +911,14 @@ export async function getTopDonors(
   limit: number = 10
 ): Promise<{ name: string; total: number; count: number }[]> {
   await initDuckDB();
+
+  if (await ensureParquetView('filer_top_contributors', 'filer_top_contributors.parquet')) {
+    const compact = await query<{ contributor_name: string; total_amount: number; gift_count: number }>(`
+      SELECT contributor_name, total_amount, gift_count FROM filer_top_contributors
+      WHERE filer_id = '${escapeSql(filerId)}' ORDER BY rank LIMIT ${limit}
+    `);
+    if (compact.length) return compact.map(row => ({ name: row.contributor_name, total: Number(row.total_amount), count: Number(row.gift_count) }));
+  }
 
   const results = await query<{ name: string; total: number; count: number }>(`
     WITH normalized AS (
@@ -1255,6 +1315,7 @@ export interface ContributorPageData {
   variants: { employer: string; occupation: string; count: number }[];
   payees: { target_name: string; target_city?: string; target_state?: string }[];
   capped: boolean;
+  excludedConduitGifts: number;
 }
 
 function sqlStringList(values: string[]): string {
@@ -1311,23 +1372,24 @@ async function attachEntityFilerIds(rows: Contribution[]): Promise<Contribution[
 export async function getContributorPageData(
   name: string,
   zip?: string,
-  options: { city?: string; employer?: string; includePre2020?: boolean } = {},
+  options: { city?: string; employer?: string; includePre2020?: boolean; includeConduits?: boolean } = {},
 ): Promise<ContributorPageData> {
   await initDuckDB();
   const rows = await contributorIndexRows(name, zip, options.city);
   const sourceNames = indexSourceNames(rows);
   const normalized = normalizeDisplayName(name);
-  const sourceCondition = sourceNames.length
-    ? `contributor_name IN (${sqlStringList(sourceNames)})`
-    : `UPPER(REGEXP_REPLACE(COALESCE(contributor_name, ''), '[^A-Z0-9]+', ' ', 'g')) = '${escapeSql(normalized)}'`;
+  const nameKeys = Array.from(new Set([normalized, ...sourceNames.map(normalizeDisplayName)].filter(Boolean)));
+  const sourceCondition = `contributor_name_key IN (${sqlStringList(nameKeys)})`;
   const conditions = [sourceCondition];
   if (zip) conditions.push(`contributor_zip5 = '${escapeSql(zip)}'`);
   if (options.city) conditions.push(`UPPER(contributor_city) = UPPER('${escapeSql(options.city)}')`);
   if (options.employer) conditions.push(`contains(lower(COALESCE(contributor_employer, '')), lower('${escapeSql(options.employer)}'))`);
+  const baseWhere = conditions.join(' AND ');
+  if (!options.includeConduits) conditions.push('via_conduit_filer = false');
   const where = conditions.join(' AND ');
   const tableSql = options.includePre2020
-    ? `(SELECT * FROM contributions UNION ALL SELECT * FROM pre2020_contributions)`
-    : 'contributions';
+    ? `(SELECT * FROM contributions_by_contributor UNION ALL SELECT *, UPPER(TRIM(REGEXP_REPLACE(COALESCE(contributor_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS contributor_name_key FROM pre2020_contributions)`
+    : 'contributions_by_contributor';
   if (options.includePre2020 && !(await ensureParquetView('pre2020_contributions', 'pre2020_contributions.parquet'))) {
     throw new Error('Pre-2020 records are not available in this data release.');
   }
@@ -1336,6 +1398,9 @@ export async function getContributorPageData(
     SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS gifts, MIN(date) AS first_date, MAX(date) AS last_date
     FROM ${tableSql} WHERE ${where}
   `);
+  const excludedConduit = await query<{ gifts: number }>(`
+    SELECT COUNT(*) AS gifts FROM ${tableSql} WHERE ${baseWhere} AND via_conduit_filer = true
+  `).catch(() => [{ gifts: 0 }]);
   const recipients = await query<ContributorRecipientSummary>(`
     SELECT c.filer_id, MAX(c.filer_name) AS filer_name, MAX(f.party) AS party,
       COUNT(*) AS gifts, SUM(c.amount) AS total, MIN(c.date) AS first_date, MAX(c.date) AS last_date
@@ -1378,6 +1443,7 @@ export async function getContributorPageData(
     variants: variants.map(row => ({ ...row, count: Number(row.count) })),
     payees,
     capped,
+    excludedConduitGifts: Number(excludedConduit[0]?.gifts || 0),
   };
 }
 
@@ -1443,13 +1509,18 @@ export async function searchContributionsFull(
   await initDuckDB();
 
   const conditions: string[] = [];
+  const useContributorAccessFile = availableParquetFiles.has('contributions_by_contributor.parquet') && Boolean(filters.query || filters.zipCode);
+  const tableName = useContributorAccessFile ? 'contributions_by_contributor' : 'contributions';
 
   if (filters.query) {
     const indexed = await contributorIndexRows(filters.query, filters.zipCode);
     const sourceNames = indexSourceNames(indexed);
-    conditions.push(sourceNames.length
-      ? `contributor_name IN (${sqlStringList(sourceNames)})`
-      : `contains(lower(contributor_name), lower('${escapeSql(filters.query)}'))`);
+    const nameKeys = Array.from(new Set([normalizeDisplayName(filters.query), ...sourceNames.map(normalizeDisplayName)].filter(Boolean)));
+    conditions.push(useContributorAccessFile && nameKeys.length
+      ? `contributor_name_key IN (${sqlStringList(nameKeys)})`
+      : sourceNames.length
+        ? `contributor_name IN (${sqlStringList(sourceNames)})`
+        : `contains(lower(contributor_name), lower('${escapeSql(filters.query)}'))`);
   }
   if (filters.dateFrom) {
     conditions.push(`date >= ${dateToInt(filters.dateFrom)}`);
@@ -1469,6 +1540,8 @@ export async function searchContributionsFull(
   if (filters.filerId) {
     conditions.push(`filer_id = '${escapeSql(filters.filerId)}'`);
   }
+  const conduit = conduitPredicate(filters.includeConduits);
+  if (conduit) conditions.push(conduit);
   if (filters.zipCode && !filters.query) {
     conditions.push(`contributor_zip5 LIKE '${escapeSql(filters.zipCode)}%'`);
   }
@@ -1482,7 +1555,7 @@ export async function searchContributionsFull(
     orderBy = `ORDER BY ${col} ${dir}`;
   }
 
-  const result = await cappedQuery<Contribution>(`SELECT *`, `FROM contributions ${whereClause}`, orderBy, cap);
+  const result = await cappedQuery<Contribution>(useContributorAccessFile ? `SELECT * EXCLUDE (contributor_name_key)` : `SELECT *`, `FROM ${tableName} ${whereClause}`, orderBy, cap);
   return { ...result, data: await attachEntityFilerIds(result.data) };
 }
 

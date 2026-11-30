@@ -28,7 +28,7 @@ EXPECTED_COLUMNS = {
         "treasurer_effective_start", "treasurer_effective_stop", "treasurer_phone",
         "treasurer_phone_ext", "contest_office_sought", "contest_district_sought",
         "office_held_place", "office_held_description", "office_sought_place",
-        "office_sought_description", "effective_start", "effective_stop",
+        "office_sought_description", "effective_start", "effective_stop", "is_conduit",
     ],
     "reports.parquet": [
         "filer_id", "filer_name", "report_id", "form_type", "report_type",
@@ -57,7 +57,7 @@ EXPECTED_COLUMNS = {
         "contributor_oos_pac_flag", "contributor_law_firm_name",
         "contributor_spouse_law_firm_name", "contributor_parent1_law_firm_name",
         "contributor_parent2_law_firm_name", "in_kind", "contribution_type",
-        "in_kind_description",
+        "in_kind_description", "via_conduit_filer",
     ],
     "pre2020_contributions.parquet": [
         "report_id", "form_type", "schedule", "schedule_type", "filer_id", "filer_name",
@@ -72,7 +72,7 @@ EXPECTED_COLUMNS = {
         "contributor_oos_pac_flag", "contributor_law_firm_name",
         "contributor_spouse_law_firm_name", "contributor_parent1_law_firm_name",
         "contributor_parent2_law_firm_name", "in_kind", "contribution_type",
-        "in_kind_description",
+        "in_kind_description", "via_conduit_filer",
     ],
     "expenditures.parquet": [
         "report_id", "form_type", "schedule", "filer_id", "filer_name", "expenditure_id",
@@ -123,6 +123,35 @@ EXPECTED_COLUMNS = {
         "link_type", "source_name", "source_city", "source_state", "target_name",
         "target_city", "target_state", "target_filer_id", "target_payee_key",
     ],
+    "contributions_by_contributor.parquet": [
+        "report_id", "form_type", "schedule", "schedule_type", "filer_id", "filer_name",
+        "contribution_id", "date", "received_date", "amount", "description", "itemized_flag",
+        "travel_flag", "contributor_type", "contributor_name_organization", "contributor_name_prefix",
+        "contributor_name_first", "contributor_name_middle", "contributor_name_last", "contributor_name_suffix",
+        "contributor_name_short", "contributor_name", "contributor_city", "contributor_state",
+        "contributor_county", "contributor_country", "contributor_postal_code", "contributor_zip5",
+        "contributor_zip", "contributor_region", "contributor_employer", "contributor_occupation",
+        "contributor_job_title", "contributor_pac_fein", "contributor_oos_pac_flag", "contributor_law_firm_name",
+        "contributor_spouse_law_firm_name", "contributor_parent1_law_firm_name", "contributor_parent2_law_firm_name",
+        "in_kind", "contribution_type", "in_kind_description", "via_conduit_filer", "contributor_name_key",
+    ],
+    "expenditures_by_payee.parquet": [
+        "report_id", "form_type", "schedule", "filer_id", "filer_name", "expenditure_id", "date", "received_date",
+        "amount", "description", "category_code", "category", "itemized_flag", "travel_flag",
+        "political_expenditure_flag", "reimbursement_intended_flag", "source_corporate_funds_flag",
+        "capital_living_expense_flag", "payee_type", "payee_name_organization", "payee_name_prefix", "payee_name_first",
+        "payee_name_middle", "payee_name_last", "payee_name_suffix", "payee_name_short", "payee_name", "payee_city",
+        "payee_state", "payee_county", "payee_country", "payee_postal_code", "payee_zip5", "payee_zip", "payee_region",
+        "credit_card_issuer", "repayment_date", "expenditure_type", "reimbursement_expected", "payee_name_key",
+    ],
+    "filer_summary.parquet": [
+        "filer_id", "year", "contributor_type", "summary_kind", "contribution_total", "contribution_count",
+        "in_kind_total", "loans_total", "expenditure_total", "expenditure_count", "first_date", "last_date",
+    ],
+    "filer_top_contributors.parquet": [
+        "filer_id", "rank", "contributor_name_key", "contributor_name", "total_amount", "gift_count",
+        "first_date", "last_date", "via_conduit_filer",
+    ],
 }
 
 
@@ -160,6 +189,19 @@ class SchemaContractTest(unittest.TestCase):
             )
             actual = [row["column_name"] for row in json.loads(result.stdout)]
             self.assertEqual(actual, expected, name)
+
+    def test_conduit_flags_are_consistent(self):
+        sql = f"""
+          SELECT
+            (SELECT is_conduit FROM read_parquet('{DATA_DIR / 'filers.parquet'}') WHERE id = '00059791') AS filer_flag,
+            (SELECT COUNT(*) FROM read_parquet('{DATA_DIR / 'contributions_2020.parquet'}') WHERE filer_id = '00059791' AND via_conduit_filer) AS conduit_rows,
+            (SELECT COUNT(*) FROM read_parquet('{DATA_DIR / 'contributions_2020.parquet'}') WHERE filer_id <> '00059791' AND via_conduit_filer) AS false_positive_rows
+        """
+        result = subprocess.run([self.duckdb, '-json', '-c', sql], check=True, capture_output=True, text=True)
+        row = json.loads(result.stdout)[0]
+        self.assertTrue(row['filer_flag'])
+        self.assertGreater(row['conduit_rows'], 0)
+        self.assertEqual(row['false_positive_rows'], 0)
 
 
 if __name__ == "__main__":

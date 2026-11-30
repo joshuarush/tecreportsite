@@ -392,6 +392,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
       <div className="space-y-6">
         {/* Header Card */}
         <div className="bg-white rounded-xl border border-slate-200 p-6">
+          {filer.id === '00059791' && <div className="mb-5 rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">ActBlue Texas is identified as a conduit filer. Its receipts are shown here; statewide and contributor totals exclude these gifts by default because recipient campaigns report them again.</div>}
           <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4">
             <div>
               <h1 className="text-2xl font-bold text-slate-900">{filer.name}</h1>

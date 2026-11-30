@@ -3,6 +3,7 @@ import DataTable, { exportToCSV, type SortState, type Column } from './DataTable
 import DatabaseLoader from './DatabaseLoader';
 import { query as duckdbQuery, waitForInit, formatCurrency, formatDate, type Contribution, type Expenditure } from '../lib/duckdb';
 import { loadTexasGeo, getCitiesInCounty, getCitiesInRegion, type TexasGeoData } from '../lib/texas-geo';
+import { normalizeDisplayName } from '../lib/name-normalization';
 
 type TransactionType = 'contributions' | 'expenditures';
 
@@ -33,6 +34,7 @@ interface AdvancedFilters {
   groupByDonor: boolean;
   minContributions: string;
   minTotalAmount: string;
+  includeConduits: boolean;
 }
 
 interface AggregatedDonor {
@@ -71,6 +73,7 @@ const DEFAULT_FILTERS: AdvancedFilters = {
   groupByDonor: false,
   minContributions: '',
   minTotalAmount: '',
+  includeConduits: false,
 };
 
 const CONTRIBUTOR_TYPES = [
@@ -364,15 +367,16 @@ export default function AdvancedSearch() {
       'transactionType', 'name', 'nameSearchType', 'searchRecipient', 'amountMin', 'amountMax',
       'dateFrom', 'dateTo', 'city', 'state', 'zipCode', 'county', 'region', 'employer', 'occupation',
       'contributorType', 'filerName', 'filerType', 'officeType', 'party', 'district',
-      'expenditureCategory', 'payeeName', 'groupByDonor', 'minContributions', 'minTotalAmount',
+      'expenditureCategory', 'payeeName', 'groupByDonor', 'minContributions', 'minTotalAmount', 'includeConduits',
     ];
     for (const key of filterKeys) {
       const value = params.get(key);
       if (value === null) continue;
       if (key === 'transactionType' && value !== 'contributions' && value !== 'expenditures') continue;
-      if (key === 'searchRecipient' || key === 'groupByDonor') {
+      if (key === 'searchRecipient' || key === 'groupByDonor' || key === 'includeConduits') {
         if (key === 'searchRecipient') newFilters.searchRecipient = value === 'true';
         if (key === 'groupByDonor') newFilters.groupByDonor = value === 'true';
+        if (key === 'includeConduits') newFilters.includeConduits = value === 'true';
       } else {
         (newFilters[key] as AdvancedFilters[typeof key]) = value;
       }
@@ -439,7 +443,7 @@ export default function AdvancedSearch() {
 
         if (filters.name) {
           const escapedName = escapeSql(filters.name);
-          if (filters.nameSearchType === 'exact') conditions.push(`${colPrefix}contributor_name ILIKE '${escapedName}'`);
+          if (filters.nameSearchType === 'exact') conditions.push(`${colPrefix}contributor_name_key = '${escapeSql(normalizeDisplayName(filters.name))}'`);
           else if (filters.nameSearchType === 'starts_with') conditions.push(`${colPrefix}contributor_name ILIKE '${escapedName}%'`);
           else conditions.push(`contains(lower(${colPrefix}contributor_name), lower('${escapedName}'))`);
         }
@@ -471,9 +475,11 @@ export default function AdvancedSearch() {
         if (filters.party) conditions.push(`f.party = '${escapeSql(filters.party)}'`);
         if (filters.filerType) conditions.push(`f.type = '${escapeSql(filters.filerType)}'`);
         if (filters.officeType) conditions.push(`(f.office_sought = '${escapeSql(filters.officeType)}' OR f.office_held = '${escapeSql(filters.officeType)}')`);
+        if (!filters.includeConduits) conditions.push(`${colPrefix}via_conduit_filer = false`);
 
         const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-        const fromClause = needsJoin ? `contributions c JOIN filers f ON c.filer_id = f.id` : `contributions`;
+        const useContributorAccessFile = !needsJoin && Boolean(filters.name) && filters.nameSearchType === 'exact';
+        const fromClause = needsJoin ? `contributions c JOIN filers f ON c.filer_id = f.id` : useContributorAccessFile ? `contributions_by_contributor` : `contributions`;
 
         if (filters.groupByDonor) {
           const havingConditions: string[] = [];
@@ -893,6 +899,11 @@ export default function AdvancedSearch() {
                       <label className="block text-sm font-medium text-slate-700 mb-1">Occupation</label>
                       <input type="text" value={filters.occupation} onChange={(e) => updateFilter('occupation', e.target.value)} placeholder="e.g., Attorney, CEO" className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-texas-blue" />
                     </div>
+                    <label className="flex items-center gap-2 text-sm text-slate-700">
+                      <input type="checkbox" checked={filters.includeConduits} onChange={(e) => updateFilter('includeConduits', e.target.checked)} className="w-4 h-4 text-texas-blue rounded" />
+                      Include gifts received by conduit filers (including ActBlue Texas)
+                    </label>
+                    <p className="text-xs text-slate-500">Default statewide results exclude gifts to ActBlue Texas because those receipts are reported again by the final recipient.</p>
                   </div>
                 )}
               </div>

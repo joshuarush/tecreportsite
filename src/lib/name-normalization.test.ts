@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { middleInitialGroup, normalizeDisplayName, samePersonName } from './name-normalization';
+import fixture from '../../scripts/refresh/name_normalization_fixture.json';
 
 describe('name normalization', () => {
   test('normalizes punctuation and whitespace', () => {
@@ -14,5 +15,9 @@ describe('name normalization', () => {
     expect(middleInitialGroup('Jane A Public')).toBe('A');
     expect(middleInitialGroup('Jane B Public')).toBe('B');
     expect(samePersonName('Jane A Public', 'Jane B Public')).toBe(false);
+  });
+
+  test('matches the pipeline normalization fixture', () => {
+    for (const row of fixture) expect(normalizeDisplayName(row.input)).toBe(row.key);
   });
 });

@@ -89,6 +89,9 @@ export default function QueryBuilder() {
     return OPERATORS.filter(op => op.types.includes(fieldType));
   };
 
+  const broadTransactionQuery = (dataSource === 'contributions' || dataSource === 'expenditures')
+    && !JSON.stringify(rootGroup).match(/"value":"[^" ]/);
+
   const updateCondition = (groupId: string, conditionId: string, updates: Partial<Condition>) => {
     const updateInGroup = (group: ConditionGroup): ConditionGroup => ({
       ...group,
@@ -210,6 +213,10 @@ export default function QueryBuilder() {
     const startTime = Date.now();
 
     try {
+      if (broadTransactionQuery && typeof window !== 'undefined' && !window.confirm('This query may scan more than 100 MB of transaction data. Continue?')) {
+        setLoading(false);
+        return;
+      }
       // Initialize DuckDB
       await waitForInit();
 
@@ -490,6 +497,7 @@ export default function QueryBuilder() {
                 </button>
               ))}
             </div>
+            {broadTransactionQuery && <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Warning: this free-form query may scan more than 100 MB before returning results. Add a filer, date, ZIP, or name condition to narrow it.</p>}
           </div>
 
           {/* Conditions Builder */}

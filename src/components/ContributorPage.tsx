@@ -51,6 +51,7 @@ export default function ContributorPage({ initialName, initialZip }: Props) {
   const [city, setCity] = useState('');
   const [employer, setEmployer] = useState('');
   const [includePre2020, setIncludePre2020] = useState(false);
+  const [includeConduits, setIncludeConduits] = useState(false);
   const [data, setData] = useState<ContributorPageData | null>(null);
   const [loading, setLoading] = useState(Boolean(initialName));
   const [error, setError] = useState<string | null>(null);
@@ -60,13 +61,13 @@ export default function ContributorPage({ initialName, initialZip }: Props) {
     setLoading(true);
     setError(null);
     try {
-      setData(await getContributorPageData(name, zip || undefined, { city: city || undefined, employer: employer || undefined, includePre2020 }));
+      setData(await getContributorPageData(name, zip || undefined, { city: city || undefined, employer: employer || undefined, includePre2020, includeConduits }));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Contributor records failed to load');
     } finally {
       setLoading(false);
     }
-  }, [name, zip, city, employer, includePre2020]);
+  }, [name, zip, city, employer, includePre2020, includeConduits]);
 
   useEffect(() => {
     if (initialName || typeof window === 'undefined') return;
@@ -113,12 +114,14 @@ export default function ContributorPage({ initialName, initialZip }: Props) {
               <div className="flex items-end"><button type="button" onClick={() => void load()} className="w-full rounded-lg bg-texas-blue px-4 py-2 font-medium text-white hover:bg-blue-800">Update records</button></div>
             </div>
             <label className="mt-4 flex items-center gap-2 text-sm text-slate-700"><input type="checkbox" checked={includePre2020} onChange={event => setIncludePre2020(event.target.checked)} /> Include pre-2020 records (loaded on demand)</label>
+            <label className="mt-2 flex items-center gap-2 text-sm text-slate-700"><input type="checkbox" checked={includeConduits} onChange={event => setIncludeConduits(event.target.checked)} /> Include gifts received by conduit filers, including ActBlue Texas</label>
           </div>
 
           {error && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-red-700">{error}</div>}
           {loading && <div className="rounded-xl border border-slate-200 bg-white p-8 text-slate-600">Loading matching records…</div>}
 
           {data && !loading && <>
+            {!includeConduits && data.excludedConduitGifts > 0 && <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Excludes {data.excludedConduitGifts.toLocaleString()} gifts to ActBlue Texas, which passes contributions through to candidates who report them again. <button type="button" className="font-semibold underline" onClick={() => setIncludeConduits(true)}>Include them</button></div>}
             <div className="grid gap-4 md:grid-cols-4">
               {[['Total', formatCurrency(data.total)], ['Gifts', data.giftCount.toLocaleString()], ['First reported', data.firstDate ? formatDate(data.firstDate) : '—'], ['Last reported', data.lastDate ? formatDate(data.lastDate) : '—']].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-200 bg-white p-5"><p className="text-sm text-slate-500">{label}</p><p className="mt-1 text-xl font-bold text-slate-900">{value}</p></div>)}
             </div>

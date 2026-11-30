@@ -3,6 +3,10 @@
 -- The refresh runner sets memory_limit, temp_directory, and
 -- preserve_insertion_order before reading this file.
 
+CREATE OR REPLACE TEMP TABLE conduit_filers AS
+SELECT CAST(filer_id AS VARCHAR) AS filer_id
+FROM read_json_auto('conduits.json');
+
 -- The TEC contribution layout has no contributor street-address lines. It
 -- provides city/state/country/postal fields, which are retained below. Do not
 -- add invented contributor address lines to this table.
@@ -74,6 +78,7 @@ COPY (
       NULLIF(TRIM(ctaSeekOfficeDescr), '') AS office_sought_description,
       NULLIF(TRIM(filerEffStartDt), '') AS effective_start,
       NULLIF(TRIM(filerEffStopDt), '') AS effective_stop,
+      EXISTS (SELECT 1 FROM conduit_filers c WHERE c.filer_id = NULLIF(TRIM(filerIdent), '')) AS is_conduit,
       ROW_NUMBER() OVER (
         PARTITION BY NULLIF(TRIM(filerIdent), '')
         ORDER BY TRY_CAST(NULLIF(TRIM(filerEffStartDt), '') AS INTEGER) DESC NULLS LAST,
@@ -84,7 +89,7 @@ COPY (
   SELECT * EXCLUDE (rn) FROM ranked WHERE rn = 1 AND id IS NOT NULL
   ORDER BY id
 ) TO 'data/filers.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
 
 -- === CONTRIBUTIONS CORE (2020+, active regular reports only) ===
 COPY (
@@ -138,14 +143,15 @@ COPY (
     UPPER(TRIM(schedFormTypeCd)) IN ('A2', 'AS2', 'C2', 'C4') AS in_kind,
     NULLIF(TRIM(schedFormTypeCd), '') AS contribution_type,
     CASE WHEN UPPER(TRIM(schedFormTypeCd)) IN ('A2', 'AS2', 'C2', 'C4')
-      THEN NULLIF(TRIM(contributionDescr), '') END AS in_kind_description
+      THEN NULLIF(TRIM(contributionDescr), '') END AS in_kind_description,
+    EXISTS (SELECT 1 FROM conduit_filers c WHERE c.filer_id = NULLIF(TRIM(filerIdent), '')) AS via_conduit_filer
   FROM read_csv_auto('csv_source/contribs_*.csv', header=true, all_varchar=true, union_by_name=true)
   WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
     AND TRY_CAST(NULLIF(TRIM(contributionAmount), '') AS DOUBLE) <> 0
     AND TRY_CAST(NULLIF(TRIM(contributionDt), '') AS INTEGER) >= 20200101
   ORDER BY filer_id, date
 ) TO 'data/contributions_2020.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
 
 -- === PRE-2020 CONTRIBUTIONS (same schema as the core table) ===
 COPY (
@@ -199,14 +205,15 @@ COPY (
     UPPER(TRIM(schedFormTypeCd)) IN ('A2', 'AS2', 'C2', 'C4') AS in_kind,
     NULLIF(TRIM(schedFormTypeCd), '') AS contribution_type,
     CASE WHEN UPPER(TRIM(schedFormTypeCd)) IN ('A2', 'AS2', 'C2', 'C4')
-      THEN NULLIF(TRIM(contributionDescr), '') END AS in_kind_description
+      THEN NULLIF(TRIM(contributionDescr), '') END AS in_kind_description,
+    EXISTS (SELECT 1 FROM conduit_filers c WHERE c.filer_id = NULLIF(TRIM(filerIdent), '')) AS via_conduit_filer
   FROM read_csv_auto('csv_source/contribs_*.csv', header=true, all_varchar=true, union_by_name=true)
   WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
     AND TRY_CAST(NULLIF(TRIM(contributionAmount), '') AS DOUBLE) <> 0
     AND TRY_CAST(NULLIF(TRIM(contributionDt), '') AS INTEGER) < 20200101
   ORDER BY filer_id, date
 ) TO 'data/pre2020_contributions.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
 
 -- === EXPENDITURES CORE (active regular reports only) ===
 COPY (
@@ -262,7 +269,7 @@ COPY (
     AND TRY_CAST(NULLIF(TRIM(expendAmount), '') AS DOUBLE) <> 0
   ORDER BY filer_id, date
 ) TO 'data/expenditures.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
 
 -- === PAYEE ADDRESS SIDECAR (same active/nonzero rows as expenditures) ===
 COPY (
@@ -278,7 +285,7 @@ COPY (
     AND TRY_CAST(NULLIF(TRIM(expendAmount), '') AS DOUBLE) <> 0
   ORDER BY expenditure_id
 ) TO 'data/expenditure_addresses.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
 
 -- === LOANS (active reports only) ===
 COPY (
@@ -344,7 +351,7 @@ COPY (
   WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
   ORDER BY filer_id, date
 ) TO 'data/loans.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
 
 -- === CANDIDATE BENEFICIARY LINKS (active reports only) ===
 COPY (
@@ -395,7 +402,7 @@ COPY (
     )
   ORDER BY filer_id, date
 ) TO 'data/candidate_links.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
 
 -- === ACTIVE REPORTS ===
 COPY (
@@ -452,7 +459,7 @@ COPY (
   WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
   ORDER BY report_id
 ) TO 'data/reports.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
 
 -- === COMPACT CONTRIBUTOR SEARCH INDEX ===
 -- The transaction table keeps the original source name. This small index
@@ -514,7 +521,7 @@ COPY (
   GROUP BY ALL
   ORDER BY normalized_name, contributor_zip5, contributor_city, contributor_state
 ) TO 'data/contributor_index.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
 
 -- === COMPACT PAYEE SEARCH INDEX ===
 COPY (
@@ -534,7 +541,7 @@ COPY (
   GROUP BY normalized_name, payee_zip5, payee_city, payee_state, payee_type
   ORDER BY normalized_name, payee_zip5, payee_city, payee_state
 ) TO 'data/payee_index.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
 
 -- === CONTRIBUTOR IDENTITY LINKS ===
 -- A link is emitted only for an exact normalized name match and compatible
@@ -594,4 +601,69 @@ COPY (
   WHERE c.normalized_name <> ''
   ORDER BY link_type, source_name, target_name
 ) TO 'data/identity_links.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+
+-- === ACCESS-PATTERN COPIES ===
+-- These retain the transaction schema and add the same normalized key used by
+-- src/lib/name-normalization.ts. Literal key/ZIP predicates let DuckDB skip
+-- row groups instead of applying a function to the sorted column.
+COPY (
+  SELECT c.*, UPPER(TRIM(REGEXP_REPLACE(COALESCE(c.contributor_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS contributor_name_key
+  FROM read_parquet('data/contributions_2020.parquet') c
+  ORDER BY contributor_zip5, contributor_name_key, date
+) TO 'data/contributions_by_contributor.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+
+COPY (
+  SELECT e.*, UPPER(TRIM(REGEXP_REPLACE(COALESCE(e.payee_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS payee_name_key
+  FROM read_parquet('data/expenditures.parquet') e
+  ORDER BY payee_zip5, payee_name_key, date
+) TO 'data/expenditures_by_payee.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+
+-- === FILER SUMMARY ===
+COPY (
+  SELECT filer_id, SUBSTR(CAST(date AS VARCHAR), 1, 4) AS year,
+    contributor_type, 'contributions' AS summary_kind,
+    SUM(amount) AS contribution_total, COUNT(*) AS contribution_count,
+    SUM(CASE WHEN in_kind THEN amount ELSE 0 END) AS in_kind_total,
+    0.0::DOUBLE AS loans_total, 0.0::DOUBLE AS expenditure_total,
+    0::BIGINT AS expenditure_count, MIN(date) AS first_date, MAX(date) AS last_date
+  FROM read_parquet('data/contributions_2020.parquet')
+  GROUP BY filer_id, year, contributor_type
+  UNION ALL
+  SELECT filer_id, SUBSTR(CAST(date AS VARCHAR), 1, 4), NULL, 'expenditures',
+    0.0, 0, 0.0, 0.0, SUM(amount), COUNT(*), MIN(date), MAX(date)
+  FROM read_parquet('data/expenditures.parquet')
+  GROUP BY filer_id, SUBSTR(CAST(date AS VARCHAR), 1, 4)
+  UNION ALL
+  SELECT filer_id, SUBSTR(CAST(date AS VARCHAR), 1, 4), NULL, 'loans',
+    0.0, 0, 0.0, SUM(amount), 0.0, 0, MIN(date), MAX(date)
+  FROM read_parquet('data/loans.parquet')
+  GROUP BY filer_id, SUBSTR(CAST(date AS VARCHAR), 1, 4)
+  ORDER BY filer_id, year, summary_kind, contributor_type
+) TO 'data/filer_summary.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+
+-- === FILER TOP CONTRIBUTORS ===
+COPY (
+  WITH grouped AS (
+    SELECT filer_id,
+      UPPER(TRIM(REGEXP_REPLACE(COALESCE(contributor_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS contributor_name_key,
+      ANY_VALUE(contributor_name) AS contributor_name,
+      SUM(amount) AS total_amount, COUNT(*) AS gift_count,
+      MIN(date) AS first_date, MAX(date) AS last_date,
+      BOOL_OR(via_conduit_filer) AS via_conduit_filer
+    FROM read_parquet('data/contributions_2020.parquet')
+    WHERE contributor_name IS NOT NULL AND TRIM(contributor_name) <> ''
+    GROUP BY filer_id, contributor_name_key
+  ), ranked AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY filer_id ORDER BY total_amount DESC, gift_count DESC, contributor_name_key) AS rank
+    FROM grouped
+  )
+  SELECT filer_id, rank, contributor_name_key, contributor_name, total_amount, gift_count,
+    first_date, last_date, via_conduit_filer
+  FROM ranked WHERE rank <= 200
+  ORDER BY filer_id, rank
+) TO 'data/filer_top_contributors.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);

@@ -52,6 +52,10 @@ TABLES = {
     "contributor_index": ("contributor_index.parquet", None, True),
     "payee_index": ("payee_index.parquet", None, True),
     "identity_links": ("identity_links.parquet", None, True),
+    "contributions_by_contributor": ("contributions_by_contributor.parquet", "received_date", True),
+    "expenditures_by_payee": ("expenditures_by_payee.parquet", "received_date", True),
+    "filer_summary": ("filer_summary.parquet", None, False),
+    "filer_top_contributors": ("filer_top_contributors.parquet", None, False),
 }
 
 # A refresh that shrinks any table below this fraction of the previous
@@ -170,6 +174,9 @@ def build_parquet(duckdb_bin: str, stage: Path, extract: Path) -> Path:
     nickname_source = SCRIPT_DIR / "vendor" / "nicknames.csv"
     if nickname_source.exists():
         shutil.copy2(nickname_source, stage / "nicknames.csv")
+    conduits_source = SCRIPT_DIR / "conduits.json"
+    if conduits_source.exists():
+        shutil.copy2(conduits_source, stage / "conduits.json")
 
     memory = os.environ.get("TEC_DUCKDB_MEMORY", "6GB")
     threads = os.environ.get("TEC_DUCKDB_THREADS", "4")
@@ -354,6 +361,10 @@ def build_manifest(stats: dict, source_meta: dict) -> dict:
             "contributor_index": stats["contributor_index"]["rows"],
             "payee_index": stats["payee_index"]["rows"],
             "identity_links": stats["identity_links"]["rows"],
+            "contributions_by_contributor": stats["contributions_by_contributor"]["rows"],
+            "expenditures_by_payee": stats["expenditures_by_payee"]["rows"],
+            "filer_summary": stats["filer_summary"]["rows"],
+            "filer_top_contributors": stats["filer_top_contributors"]["rows"],
         },
         "tables": stats,
     }

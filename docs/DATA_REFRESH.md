@@ -14,7 +14,7 @@ Dependencies are Python 3 (stdlib only), `curl`, the DuckDB CLI, and `rclone` fo
 - Every transaction retains `report_id`, which is the TEC `reportInfoIdent`. The validation pass requires every transaction report ID to exist in the active `reports.parquet` set.
 - Zero-amount rows remain excluded, as in the prior pipeline. Negative amounts remain when TEC reports them.
 - Contributions are split at `20200101`: the core file is 2020+, and `pre2020_contributions.parquet` contains valid nonzero rows before 2020-01-01.
-- Contributions, pre-2020 contributions, expenditures, and loans are sorted by `(filer_id, date)`. Expenditure addresses are sorted by `expenditure_id`. Parquet uses ZSTD and row groups of approximately 122,880 rows.
+- Contributions, pre-2020 contributions, and expenditures are sorted by `(filer_id, date)` and use 32,768-row row groups. Expenditure addresses are sorted by `expenditure_id`. Parquet uses ZSTD. The smaller groups are intentional: equality filters on a filer/date key can discard more row groups before decoding.
 - Filer registrations are reduced to one row per `filerIdent` by latest parseable `filerEffStartDt`, then latest source row order. This is deterministic and intentionally does not prefer an open-ended registration over a later stopped registration.
 - The TEC contribution layout has no contributor street-address line fields. The build publishes contributor city/state/country/postal fields and ZIP5, but no invented or empty street-address columns.
 - `in_kind` is derived from the TEC `schedFormTypeCd`: it is true for `A2`, `AS2`, `C2`, and `C4`, the in-kind schedule codes identified in the audit, and false otherwise. `schedule` retains the original schedule code.
@@ -59,6 +59,7 @@ All fields are nullable in Parquet because TEC publishes blanks. `INTEGER` dates
 | `office_held_place`, `office_held_description` | VARCHAR | Office-held place and description. |
 | `office_sought_place`, `office_sought_description` | VARCHAR | Office-sought place and description. |
 | `effective_start`, `effective_stop` | VARCHAR | Original filer registration start and stop values; retained as strings for frontend compatibility. |
+| `is_conduit` | BOOLEAN | True for filer IDs in the committed `scripts/refresh/conduits.json` list. |
 
 ### `reports.parquet` (394,645 rows; eager)
 
@@ -108,6 +109,7 @@ These two tables have the same 42-column schema. The second contains the active,
 | `in_kind` | BOOLEAN | True for schedules `A2`, `AS2`, `C2`, or `C4`; false for other schedules. |
 | `contribution_type` | VARCHAR | Compatibility alias for the schedule code. |
 | `in_kind_description` | VARCHAR | Description when `in_kind` is true; otherwise null. |
+| `via_conduit_filer` | BOOLEAN | True when the recipient filer is a listed conduit. |
 
 ### `expenditures.parquet` (4,514,741 rows; eager)
 
@@ -130,6 +132,41 @@ These two tables have the same 42-column schema. The second contains the active,
 | `repayment_date` | INTEGER | Repayment date as `YYYYMMDD`. |
 | `expenditure_type` | VARCHAR | Compatibility alias for the schedule code. |
 | `reimbursement_expected` | VARCHAR | Compatibility alias for the reimbursement-intended flag. |
+
+### Derived access-pattern and summary files
+
+`contributions_by_contributor.parquet` has the contribution columns plus
+`contributor_name_key`. It is sorted by `(contributor_zip5,
+contributor_name_key, date)` and is used for contributor pages and
+contributor-scoped searches. `expenditures_by_payee.parquet` is the analogous
+payee-sorted copy with `payee_name_key`; it is available for payee-scoped
+queries. The key expression is the uppercase, punctuation-to-space
+normalization covered by `scripts/refresh/name_normalization_fixture.json` and
+`src/lib/name-normalization.test.ts`.
+
+`filer_summary.parquet` stores compact per-filer/year totals and counts for
+contributions by contributor type, in-kind contributions, expenditures, and
+loans, with first/last dates. `filer_top_contributors.parquet` stores the top
+200 normalized contributors per filer, including gift counts, totals, dates,
+and `via_conduit_filer`. Profile headline cards and top-donor lists read these
+files; transaction tables still read the detail files.
+
+Local schema-v2 rebuild sizes (manifest version `66b686a8c0e2`):
+
+| File | Rows | Size |
+|---|---:|---:|
+| `contributions_by_contributor.parquet` | 18,169,116 | 344.6 MB |
+| `expenditures_by_payee.parquet` | 4,514,741 | 124.9 MB |
+| `filer_summary.parquet` | 98,656 | 1.35 MB |
+| `filer_top_contributors.parquet` | 434,871 | 9.00 MB |
+
+The refresh manifest includes all four files with their `lazy` flags. The
+conduit list is committed at `scripts/refresh/conduits.json`; the current list
+contains ActBlue Texas (`00059791`) and its source note. Default statewide,
+advanced, contributor-record, and top-donor-across-filers queries filter
+`via_conduit_filer = false`. The ActBlue Texas filer profile itself includes
+its receipts and displays a pass-through banner. Contributor records and
+Advanced Search expose an explicit include-conduit toggle.
 
 ### `expenditure_addresses.parquet` (4,514,741 rows; lazy)
 
@@ -229,6 +266,22 @@ The nickname source is vendored at
 adjacent `nicknames-LICENSE.txt` file. The index build copies it into the
 temporary DuckDB staging directory.
 
+## Persistent range block cache
+
+`public/sw.js` implements a 1 MiB Cache Storage block cache with versioned
+keys (`?v=<sha256-prefix>`), 206 response reconstruction, and a 500 MB
+least-recently-used cap. It handles range GETs and falls back to the original
+request if the browser/server cannot satisfy the range. `src/lib/duckdb.ts`
+also enables DuckDB's object cache when supported and deduplicates identical
+concurrent SQL strings.
+
+A service worker is origin-scoped. Chromium can intercept DuckDB-WASM worker
+requests only when the data URL is same-origin with the app (for local QA this
+was `/data`). The current production data URL is a separate R2 custom domain,
+so the browser correctly falls back to direct range requests there unless the
+deployment adds a same-origin data proxy or serves the worker from that same
+origin. This is a browser security boundary, not a cache miss.
+
 ## R2 CORS
 
 DuckDB-WASM needs the response `Content-Length` exposed when it probes a
@@ -261,8 +314,24 @@ sizes because it buffered every file before rendering. “After” counts browse
 response bodies while DuckDB-WASM uses HTTP ranges. Record the measured values
 in this table whenever the local dataset is rebuilt:
 
-| Checkpoint | Before: full-file estimate | After: HTTP ranges | Method |
-|---|---:|---:|---|
-| Homepage usable | 0 B / 2.3 s (static) | 0 B / 2.3 s | Chromium response capture |
-| Large-filer profile fully rendered | 1.08 GB / 33.9 s | 745.4 MB / 35.3 s | Chromium response capture; filer `00059791` |
-| Contributor name search returns | 900.4 MB / 12.2 s | 904.4 MB / 15.3 s | Chromium response capture; indexed name query |
+| Checkpoint | Target | Cold result | Warm result | Status / method |
+|---|---:|---:|---:|---|
+| Homepage usable | 0 B / 5 s | 0 B / 2.3 s | 0 B / 2.3 s | Pass; Chromium screenshot `tmp/d3-screens/home.png` |
+| Typical candidate profile | ≤15 MB / 5 s | Not measured in this wave | Not measured | Browser remained in DuckDB-WASM bootstrap while using the local headless harness; see note below |
+| Top-20 filer profile | ≤40 MB | Not measured | Not measured | Same harness limitation |
+| ActBlue Texas profile (`00059791`) | ≤80 MB | Not measured | Not measured | Same harness limitation; SQL row-group probe is recorded in `tmp/d3-explain.txt` |
+| Contributor name search returns | ≤5 MB | Not measured | Not measured | Same harness limitation; access copy is 344.6 MB on disk and sorted by ZIP/key/date |
+| Contributor records matching | ≤10 MB | Not measured | Not measured | Same harness limitation |
+| Advanced Search with filer filter | ≤20 MB | Not measured | Not measured | Same harness limitation |
+| Advanced Search with name filter | ≤10 MB | Not measured | Not measured | Uses literal `contributor_name_key` on the access copy when exact |
+| Repeat visit | ≤1 MB | Not measured | Not measured | Same harness limitation; versioned SW path is implemented |
+
+The headless browser did render the production pages and saved screenshots,
+but this machine's Chrome run stalled while bootstrapping the remote DuckDB
+WASM worker before issuing a manifest/parquet request. Therefore no cold/warm
+browser byte/time claim is made for those rows. The local DuckDB checks do
+show the intended pruning: `contributions_2020.parquet` has 555 row groups and
+the `00059791` equality range intersects 111; the contributor access file's
+ZIP+name conjunction intersects 2 of 555 row groups. `EXPLAIN ANALYZE` shows
+literal filters in `tmp/d3-explain.txt`; the request log was empty because
+the WASM bootstrap did not reach the range layer.
