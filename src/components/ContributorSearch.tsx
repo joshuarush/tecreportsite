@@ -2,67 +2,53 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import FacetedFilters, { type FilterValues } from './FacetedFilters';
 import DataTable, { exportToCSV, type SortState, type Column } from './DataTable';
 import DatabaseLoader from './DatabaseLoader';
-import { searchContributionsFull, formatCurrency, formatDate, type SearchFilters, type Contribution, type SortParams } from '../lib/search';
+import { searchContributorGroups, formatCurrency, formatDate, type SearchFilters, type ContributorSearchGroup, type SortParams } from '../lib/search';
 
 interface ContributorSearchProps {
   initialQuery?: string;
 }
 
-const COLUMNS: Column<Contribution>[] = [
+const COLUMNS: Column<ContributorSearchGroup>[] = [
   {
     key: 'contributor_name',
     header: 'Contributor',
     render: (row) => (
       <div>
         <a
-          href={row.contributor_type === 'INDIVIDUAL'
-            ? `/contributor?name=${encodeURIComponent(row.contributor_name || '')}${row.contributor_zip5 ? `&zip=${encodeURIComponent(row.contributor_zip5)}` : ''}`
-            : row.entity_filer_id
-              ? `/candidate?id=${encodeURIComponent(row.entity_filer_id)}`
-            : `/search/contributors?q=${encodeURIComponent(row.contributor_name || '')}${row.contributor_city ? `&city=${encodeURIComponent(row.contributor_city)}` : ''}`}
+          href={`/contributor/?name=${encodeURIComponent(row.contributor_name || '')}${row.contributor_zip5 ? `&zip=${encodeURIComponent(row.contributor_zip5)}` : ''}`}
           className="font-medium text-texas-blue hover:text-blue-700 text-sm block"
         >
           {row.contributor_name || 'Unknown'}
         </a>
-        {row.in_kind && <span className="inline-flex mt-1 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-100 text-amber-800">In-kind</span>}
-        {row.contributor_employer && (
-          <div className="text-xs text-slate-500">{row.contributor_employer}</div>
-        )}
       </div>
     ),
   },
   {
-    key: 'filer_name',
-    header: 'Recipient',
-    render: (row) => (
-      <a href={`/candidate?id=${row.filer_id}`} className="text-sm text-texas-blue hover:text-blue-700">
-        {row.filer_name || row.filer_id}
-      </a>
-    ),
-  },
-  {
-    key: 'amount',
-    header: 'Amount',
-    align: 'right',
-    render: (row) => (
-      <span className="font-medium text-green-700 text-sm">{formatCurrency(row.amount)}</span>
-    ),
-  },
-  {
-    key: 'date',
-    header: 'Date',
-    render: (row) => <span className="text-slate-600">{formatDate(row.date)}</span>,
-  },
-  {
     key: 'contributor_city',
     header: 'Location',
-    hidden: 'mobile',
-    render: (row) => (
-      <span className="text-slate-600">
-        {row.contributor_city}
-        {row.contributor_state && `, ${row.contributor_state}`}
-      </span>
-    ),
+    render: (row) => <span className="text-slate-600">{[row.contributor_city, row.contributor_state, row.contributor_zip5].filter(Boolean).join(', ') || '—'}</span>,
+  },
+  {
+    key: 'gift_count',
+    header: 'Gifts',
+    align: 'right',
+    render: (row) => row.gift_count.toLocaleString(),
+  },
+  {
+    key: 'total_amount',
+    header: 'Total',
+    align: 'right',
+    render: (row) => <span className="font-medium text-green-700 text-sm">{formatCurrency(row.total_amount)}</span>,
+  },
+  {
+    key: 'first_date',
+    header: 'First gift',
+    render: (row) => <span className="text-slate-600">{formatDate(row.first_date)}</span>,
+  },
+  {
+    key: 'last_date',
+    header: 'Last gift',
+    render: (row) => <span className="text-slate-600">{formatDate(row.last_date)}</span>,
   },
 ];
 
@@ -78,13 +64,15 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
     officeType: '',
     filerType: '',
   });
-  const [results, setResults] = useState<Contribution[]>([]);
+  const [results, setResults] = useState<ContributorSearchGroup[]>([]);
   const [totalCount, setTotalCount] = useState(0);
+  const [capped, setCapped] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [initialized, setInitialized] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [sortState, setSortState] = useState<SortState | null>(null);
+  const [slowSearch, setSlowSearch] = useState(false);
   const readyMarked = useRef(false);
 
   useEffect(() => {
@@ -104,6 +92,7 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
     try {
       const searchFilters: SearchFilters = {
         query: query || undefined,
+        containsNames: slowSearch,
         dateFrom: filters.dateFrom || undefined,
         dateTo: filters.dateTo || undefined,
         amountMin: filters.amountMin ? parseFloat(filters.amountMin) : undefined,
@@ -111,13 +100,14 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
         contributorType: filters.contributorType || undefined,
       };
 
-      const result = await searchContributionsFull(
+      const result = await searchContributorGroups(
         searchFilters,
         sortState as SortParams | undefined
       );
 
       setResults(result.data);
       setTotalCount(result.totalCount);
+      setCapped(result.capped);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Contributor search failed';
       console.error('Search error:', error);
@@ -126,14 +116,14 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
       setLoading(false);
       setHasSearched(true);
     }
-  }, [query, filters, sortState]);
+  }, [query, filters, sortState, slowSearch]);
 
   useEffect(() => {
     const hasFilter = Object.values(filters).some(value => Boolean(value));
     if (initialized && (query.trim() || hasFilter)) {
       performSearch();
     }
-  }, [initialized, filters, sortState]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [initialized, filters, sortState, slowSearch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!readyMarked.current && initialized && query.trim() && hasSearched && !loading) {
@@ -197,6 +187,16 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
         showContributorFilters={true}
       />
 
+      <label className="flex items-center gap-2 text-sm text-slate-600">
+        <input
+          type="checkbox"
+          checked={slowSearch}
+          onChange={(event) => setSlowSearch(event.target.checked)}
+          className="rounded border-slate-300 text-texas-blue focus:ring-texas-blue"
+        />
+        Search inside names (slow)
+      </label>
+
       {error && (
         <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-red-700">
           <div><strong>Search failed:</strong> {error}</div>
@@ -206,6 +206,11 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
 
       {/* Results Table */}
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        {capped && !loading && (
+          <div className="px-4 py-2 text-sm text-amber-700 bg-amber-50 border-b border-amber-100">
+            Showing top 200 of {totalCount.toLocaleString()} donor groups.
+          </div>
+        )}
         <DataTable
           columns={COLUMNS}
           data={results}
@@ -213,8 +218,9 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
           sortState={sortState}
           onSort={handleSort}
           onExportCSV={handleExportCSV}
-          rowKey={(row) => row.contribution_id || row.id || `${row.filer_id}-${row.date}-${row.amount}-${row.contributor_name}`}
-          totalCount={totalCount}
+          rowKey={(row) => `${row.normalized_name}-${row.contributor_zip5 || ''}-${row.contributor_city || ''}-${row.contributor_state || ''}`}
+          totalCount={capped ? results.length : totalCount}
+          resultCap={200}
           emptyMessage="No contributions found. Try adjusting your search criteria."
         />
       </div>

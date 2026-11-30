@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import struct
@@ -16,6 +17,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from urllib.parse import quote
 from pathlib import Path
 from typing import Any
 
@@ -53,18 +55,33 @@ def choose_inputs() -> dict[str, Any]:
         "read_parquet('data/contributor_index.parquet') WHERE normalized_name = 'WILLIAMS' "
         "GROUP BY normalized_name, contributor_zip5 ORDER BY gift_count DESC LIMIT 1"
     )[0]
+    garcia = run_json_query(
+        "SELECT COUNT(*) AS groups FROM read_parquet('data/contributor_index.parquet') "
+        "WHERE last_name_key = 'GARCIA'"
+    )[0]
+    organization = run_json_query(
+        "SELECT COUNT(*) AS groups FROM read_parquet('data/contributor_index.parquet') "
+        "WHERE normalized_name >= 'VALERO' AND normalized_name < 'VALERP'"
+    )[0]
     full = run_json_query(
         "SELECT normalized_name, contributor_zip5, SUM(gift_count) AS gift_count FROM "
-        "read_parquet('data/contributor_index.parquet') WHERE contributor_type = 'INDIVIDUAL' "
-        "AND normalized_name LIKE '% %' GROUP BY normalized_name, contributor_zip5 "
+        "read_parquet('data/contributor_index.parquet') WHERE contributor_type = 'INDIVIDUAL' AND NOT is_alias "
+        "AND array_length(string_split(normalized_name, ' ')) >= 3 GROUP BY normalized_name, contributor_zip5 "
         "ORDER BY gift_count DESC, normalized_name LIMIT 1"
     )[0]
+    full_prefix = " ".join(full["normalized_name"].split()[:2])
     return {
         "typical": {"filer_id": median["filer_id"], "rows": int(median["n"])},
         "top20": {"filer_id": top20["filer_id"], "rows": int(top20["n"])},
         "actblue": {"filer_id": "00059791", "rows": 3577942},
         "common_search": {"query": "WILLIAMS", "zip": common["contributor_zip5"]},
-        "full_search": {"query": full["normalized_name"], "zip": full["contributor_zip5"]},
+        "garcia_search": {"query": "GARCIA", "index_groups": int(garcia["groups"])},
+        "organization_search": {"query": "VALERO", "index_groups": int(organization["groups"])},
+        # Keep this as a two-token prefix so benchmark output never includes
+        # the complete name selected from the data.
+        "full_search": {"query": full_prefix, "zip": full["contributor_zip5"]},
+        # The records page needs the exact name. bench.json stays in gitignored tmp/.
+        "records_page": {"name": full["normalized_name"], "zip": full["contributor_zip5"]},
     }
 
 
@@ -177,7 +194,7 @@ class CDP:
 
     def evaluate(self, expression: str) -> Any:
         result = self.command("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True})
-        return result.get("result", {}).get("result", {}).get("value")
+        return result.get("result", {}).get("value")
 
     def close(self) -> None:
         self.sock.close()
@@ -226,6 +243,9 @@ def run_scenario(cdp: CDP, log_path: Path, name: str, url: str, condition: str, 
     cdp.command("Page.navigate", {"url": url})
     ready_ms = cdp.wait_for_console("armadollar:ready", started_at=navigation_started)
     bytes_read, get_requests, head_requests = read_log(log_path)
+    page_text = cdp.evaluate("document.body?.innerText || ''") or ''
+    result_match = re.search(r"([0-9,]+) results?", page_text, re.IGNORECASE)
+    table_rows = cdp.evaluate("document.querySelectorAll('table tbody tr').length")
     safe_name = "".join(char.lower() if char.isalnum() else "_" for char in name).strip("_")
     shutil.copy2(log_path, log_path.parent / f"{safe_name}.log")
     return {
@@ -236,6 +256,7 @@ def run_scenario(cdp: CDP, log_path: Path, name: str, url: str, condition: str, 
         "get_requests": get_requests,
         "head_requests": head_requests,
         "ready_ms": round(ready_ms, 1) if ready_ms is not None else None,
+        "result_count": int(result_match.group(1).replace(',', '')) if result_match else (int(table_rows) if table_rows is not None else None),
         "navigation_seconds": round(time.perf_counter() - navigation_started, 3),
     }
 
@@ -303,9 +324,11 @@ def main() -> None:
         for name, url, condition in [
             ("B top-20 filer profile", f"{base}/candidate/index.html?id={inputs['top20']['filer_id']}", candidate_condition),
             ("C ActBlue Texas profile", f"{base}/candidate/index.html?id={inputs['actblue']['filer_id']}", candidate_condition),
-            ("D common surname search", f"{base}/search/contributors/index.html?q={inputs['common_search']['query']}", search_condition),
-            ("D full name search", f"{base}/search/contributors/index.html?q={inputs['full_search']['query']}", search_condition),
-            ("E contributor records page", f"{base}/contributor/index.html?name={inputs['full_search']['query']}&zip={inputs['full_search']['zip']}", contributor_condition),
+            ("D surname WILLIAMS", f"{base}/search/contributors/index.html?q={quote(inputs['common_search']['query'])}", search_condition),
+            ("E surname GARCIA", f"{base}/search/contributors/index.html?q={quote(inputs['garcia_search']['query'])}", search_condition),
+            ("F organization prefix VALERO", f"{base}/search/contributors/index.html?q={quote(inputs['organization_search']['query'])}", search_condition),
+            ("G partial full-name prefix", f"{base}/search/contributors/index.html?q={quote(inputs['full_search']['query'])}", search_condition),
+            ("H contributor records page", f"{base}/contributor/index.html?name={quote(inputs['records_page']['name'])}&zip={quote(inputs['records_page']['zip'])}", contributor_condition),
         ]:
             profile = Path(tempfile.mkdtemp(prefix="armadollar-bench-cold-"))
             process, scenario_cdp = launch_chrome(profile)
@@ -313,10 +336,10 @@ def main() -> None:
             results.append(run_scenario(scenario_cdp, log_path, name, url, condition))
             active.remove((process, scenario_cdp, profile))
             close_chrome(process, scenario_cdp, profile)
-        # Leave the page first so F is a real second page load, not a no-op.
+        # Leave the page first so the warm repeat is a real second page load.
         a_cdp.command("Page.navigate", {"url": "about:blank"})
         time.sleep(1)
-        results.append(run_scenario(a_cdp, log_path, "F warm repeat of A", f"{base}/candidate/index.html?id={inputs['typical']['filer_id']}", candidate_condition, "warm"))
+        results.append(run_scenario(a_cdp, log_path, "I warm repeat of A", f"{base}/candidate/index.html?id={inputs['typical']['filer_id']}", candidate_condition, "warm"))
     finally:
         for process, cdp, profile in active:
             close_chrome(process, cdp, profile)
@@ -330,9 +353,9 @@ def main() -> None:
 
     payload = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "inputs": inputs, "browser": "Google Chrome --headless=new via Chrome DevTools Protocol", "results": results}
     output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    print("scenario\tbytes\tget_requests\thead_requests\tready_ms\tprofile")
+    print("scenario\tbytes\tget_requests\thead_requests\tready_ms\tresult_count\tprofile")
     for row in results:
-        print(f"{row['name']}\t{row['bytes']}\t{row['get_requests']}\t{row['head_requests']}\t{row['ready_ms']}\t{row['profile']}")
+        print(f"{row['name']}\t{row['bytes']}\t{row['get_requests']}\t{row['head_requests']}\t{row['ready_ms']}\t{row['result_count']}\t{row['profile']}")
 
 
 if __name__ == "__main__":

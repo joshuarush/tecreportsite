@@ -116,7 +116,12 @@ EXPECTED_COLUMNS = {
         "category", "political_expenditure_flag",
     ],
     "contributor_index.parquet": [
-        "normalized_name", "source_names", "middle_initial", "contributor_zip5",
+        "normalized_name", "last_name_key", "source_names", "middle_initial", "contributor_zip5",
+        "contributor_city", "contributor_state", "contributor_type", "gift_count",
+        "total_amount", "first_date", "last_date", "is_alias",
+    ],
+    "contributor_surname_index.parquet": [
+        "last_name_key", "normalized_name", "middle_initial", "contributor_zip5",
         "contributor_city", "contributor_state", "contributor_type", "gift_count",
         "total_amount", "first_date", "last_date",
     ],

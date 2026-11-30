@@ -145,6 +145,18 @@ queries. The key expression is the uppercase, punctuation-to-space
 normalization covered by `scripts/refresh/name_normalization_fixture.json` and
 `src/lib/name-normalization.test.ts`.
 
+`contributor_index.parquet` adds `last_name_key`, using the normalized TEC
+last-name field for individuals and the first normalized word of an
+organization name for entities. It is sorted by `(normalized_name,
+contributor_zip5, contributor_city, contributor_state)` for full-name prefix
+ranges. `contributor_surname_index.parquet` contains the same grouped rows
+without the display-only `source_names` array, sorted by `(last_name_key,
+total_amount DESC)`, so a one-word surname lookup can use a literal equality
+predicate. Contributor search displays the normalized name and returns one grouped
+row per normalized name and location, with gifts, total, and first/last dates;
+the browser caps the display at the top 200 groups and retains an explicit
+“Search inside names (slow)” contains fallback on the contributor index.
+
 `reports_by_filer.parquet` stores only the report-history columns used by the
 profile page, sorted by filer. `filer_summary.parquet` stores compact per-filer/year totals and counts for
 contributions by contributor type, in-kind contributions, expenditures, and
@@ -250,11 +262,14 @@ can be overridden for local testing with `PUBLIC_DATA_BASE_URL`, for example:
 PUBLIC_DATA_BASE_URL=http://127.0.0.1:8787 bun run dev
 ```
 
-The manifest now includes three schema-v2 search/identity artifacts:
+The manifest now includes four schema-v2 search/identity artifacts:
 
 - `contributor_index.parquet` expands the vendored Carlton Northern nickname
   pairs into normalized display-name aliases, retaining source names, ZIP5,
-  city, state, contributor type, gift count, total, and first/last dates.
+  city, state, contributor type, gift count, total, first/last dates, and
+  `last_name_key`.
+- `contributor_surname_index.parquet` is the same grouped contributor data
+  sorted for literal surname equality and total-descending results.
 - `payee_index.parquet` provides the equivalent compact lookup for payees.
 - `identity_links.parquet` is lazy and contains only exact normalized-name
   matches with compatible city/state values. Its `link_type` is either

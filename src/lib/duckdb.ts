@@ -28,6 +28,7 @@ export interface DataManifest {
     loans?: number;
     candidate_links?: number;
     contributor_index?: number;
+    contributor_surname_index?: number;
     payee_index?: number;
     identity_links?: number;
     contributions_by_contributor?: number;
@@ -52,6 +53,7 @@ const FALLBACK_PARQUET_FILES: ParquetFileEntry[] = [
   { name: 'loans.parquet', size: 0 },
   { name: 'candidate_links.parquet', size: 0 },
   { name: 'contributor_index.parquet', size: 0 },
+  { name: 'contributor_surname_index.parquet', size: 0 },
   { name: 'payee_index.parquet', size: 0 },
   { name: 'identity_links.parquet', size: 0 },
   { name: 'contributions_by_contributor.parquet', size: 0 },
@@ -478,6 +480,8 @@ async function runQuery<T = Record<string, unknown>>(sql: string): Promise<T[]> 
   if (/(?:FROM|JOIN)\s+reports\b/i.test(sql)) await ensureParquetView('reports', 'reports.parquet');
   if (/(?:FROM|JOIN)\s+pre2020_contributions\b/i.test(sql)) await ensureParquetView('pre2020_contributions', 'pre2020_contributions.parquet');
   if (/(?:FROM|JOIN)\s+contributions_by_contributor\b/i.test(sql)) await ensureParquetView('contributions_by_contributor', 'contributions_by_contributor.parquet');
+  if (/(?:FROM|JOIN)\s+contributor_index\b/i.test(sql)) await ensureParquetView('contributor_index', 'contributor_index.parquet');
+  if (/(?:FROM|JOIN)\s+contributor_surname_index\b/i.test(sql)) await ensureParquetView('contributor_surname_index', 'contributor_surname_index.parquet');
   if (/(?:FROM|JOIN)\s+expenditures_by_payee\b/i.test(sql)) await ensureParquetView('expenditures_by_payee', 'expenditures_by_payee.parquet');
   if (/(?:FROM|JOIN)\s+reports_by_filer\b/i.test(sql)) await ensureParquetView('reports_by_filer', 'reports_by_filer.parquet');
   if (/(?:FROM|JOIN)\s+filers\b/i.test(sql)) await ensureFilersView();
@@ -505,6 +509,7 @@ export async function getCacheInfo(): Promise<{ files: string[]; totalSize: numb
 // Search filters interface
 export interface SearchFilters {
   query?: string;
+  containsNames?: boolean;
   dateFrom?: string;
   dateTo?: string;
   amountMin?: number;
@@ -1317,9 +1322,23 @@ async function cappedQuery<T>(
 
 export interface ContributorIndexRow {
   normalized_name: string;
+  last_name_key?: string;
   source_names_text?: string;
   source_names?: string[];
   middle_initial?: string;
+  contributor_zip5?: string;
+  contributor_city?: string;
+  contributor_state?: string;
+  contributor_type?: string;
+  gift_count: number;
+  total_amount: number;
+  first_date: number;
+  last_date: number;
+}
+
+export interface ContributorSearchGroup {
+  normalized_name: string;
+  contributor_name: string;
   contributor_zip5?: string;
   contributor_city?: string;
   contributor_state?: string;
@@ -1366,6 +1385,122 @@ function indexSourceNames(rows: ContributorIndexRow[]): string[] {
     if (Array.isArray(row.source_names)) return row.source_names;
     return typeof row.source_names === 'string' ? [row.source_names] : [];
   }).filter(Boolean)));
+}
+
+function normalizedPrefixUpperBound(prefix: string): string {
+  if (!prefix) return '';
+  const chars = Array.from(prefix);
+  const last = chars.length - 1;
+  chars[last] = String.fromCharCode(chars[last].charCodeAt(0) + 1);
+  return chars.join('');
+}
+
+const CONTRIBUTOR_GROUP_SORT_COLUMNS: Record<string, string> = {
+  contributor_name: 'contributor_name',
+  contributor_city: 'contributor_city',
+  contributor_type: 'contributor_type',
+  gift_count: 'gift_count',
+  total_amount: 'total_amount',
+  first_date: 'first_date',
+  last_date: 'last_date',
+};
+
+/**
+ * Search the compact contributor indexes and return one row per donor name
+ * and location. Fast paths use literal range/equality predicates on the
+ * sorted keys; the explicit slow mode is the only path that applies contains
+ * to an index column.
+ */
+export async function searchContributorGroups(
+  filters: SearchFilters,
+  sort?: SortParams,
+  cap = 200,
+): Promise<FullSearchResult<ContributorSearchGroup>> {
+  await initDuckDB();
+
+  const normalizedQuery = filters.query ? normalizeDisplayName(filters.query) : '';
+  const indexReady = await ensureParquetView('contributor_index', 'contributor_index.parquet');
+  if (!indexReady) return { data: [], totalCount: 0, capped: false };
+
+  const groupConditions: string[] = [];
+  if (filters.amountMin !== undefined) groupConditions.push(`total_amount >= ${filters.amountMin}`);
+  if (filters.amountMax !== undefined) groupConditions.push(`total_amount <= ${filters.amountMax}`);
+  if (filters.contributorType) groupConditions.push(`contributor_type = '${escapeSql(filters.contributorType)}'`);
+  if (filters.zipCode) groupConditions.push(`contributor_zip5 LIKE '${escapeSql(filters.zipCode)}%'`);
+  // A grouped row is relevant when any of its gifts overlaps the requested
+  // date window. Totals remain the published all-time group totals.
+  if (filters.dateFrom) groupConditions.push(`last_date >= ${dateToInt(filters.dateFrom)}`);
+  if (filters.dateTo) groupConditions.push(`first_date <= ${dateToInt(filters.dateTo)}`);
+  const groupWhere = groupConditions.length ? `WHERE ${groupConditions.join(' AND ')}` : '';
+
+  const surnameProjection = `
+    SELECT normalized_name,
+      normalized_name AS contributor_name,
+      contributor_zip5, contributor_city, contributor_state, contributor_type,
+      gift_count, total_amount, first_date, last_date
+    FROM`;
+  // contributor_index also holds nickname expansions (is_alias). Show and link
+  // those under the reported name, or the records page would find nothing.
+  const projection = `
+    SELECT normalized_name,
+      CASE WHEN is_alias THEN source_names[1] ELSE normalized_name END AS contributor_name,
+      contributor_zip5, contributor_city, contributor_state, contributor_type,
+      gift_count, total_amount, first_date, last_date
+    FROM`;
+  let candidateSql: string;
+  if (filters.containsNames && normalizedQuery) {
+    candidateSql = `${projection} contributor_index
+      WHERE contains(normalized_name, '${escapeSql(normalizedQuery)}')`;
+  } else if (normalizedQuery && !normalizedQuery.includes(' ')) {
+    const upper = normalizedPrefixUpperBound(normalizedQuery);
+    const surnameReady = await ensureParquetView('contributor_surname_index', 'contributor_surname_index.parquet');
+    const surname = surnameReady
+      ? `${surnameProjection} contributor_surname_index WHERE last_name_key = '${escapeSql(normalizedQuery)}'`
+      : `SELECT normalized_name,
+          normalized_name AS contributor_name,
+          contributor_zip5, contributor_city, contributor_state, contributor_type,
+          gift_count, total_amount, first_date, last_date
+        FROM contributor_index WHERE false`;
+    const prefix = `${projection} contributor_index
+      WHERE normalized_name >= '${escapeSql(normalizedQuery)}'
+        AND normalized_name < '${escapeSql(upper)}'`;
+    candidateSql = `SELECT * FROM (${surname} UNION ALL ${prefix}) candidates`;
+  } else if (normalizedQuery) {
+    const upper = normalizedPrefixUpperBound(normalizedQuery);
+    candidateSql = `${projection} contributor_index
+      WHERE normalized_name >= '${escapeSql(normalizedQuery)}'
+        AND normalized_name < '${escapeSql(upper)}'`;
+  } else {
+    candidateSql = `${projection} contributor_index`;
+  }
+
+  const groupedFrom = `FROM (
+    WITH candidates AS (
+      ${candidateSql}
+    ), deduped AS (
+      SELECT *, ROW_NUMBER() OVER (
+        PARTITION BY normalized_name, contributor_zip5, contributor_city, contributor_state
+        ORDER BY total_amount DESC, contributor_name
+      ) AS row_number
+      FROM candidates
+    )
+    SELECT normalized_name, contributor_name, contributor_zip5, contributor_city,
+      contributor_state, contributor_type, gift_count, total_amount, first_date, last_date
+    FROM deduped
+    WHERE row_number = 1
+  ) groups ${groupWhere}`;
+
+  let orderBy = 'ORDER BY total_amount DESC, contributor_name ASC';
+  if (sort && CONTRIBUTOR_GROUP_SORT_COLUMNS[sort.column]) {
+    const direction = sort.direction === 'asc' ? 'ASC' : 'DESC';
+    orderBy = `ORDER BY ${CONTRIBUTOR_GROUP_SORT_COLUMNS[sort.column]} ${direction}, contributor_name ASC`;
+  }
+  return cappedQuery<ContributorSearchGroup>(
+    'SELECT *',
+    groupedFrom,
+    orderBy,
+    cap,
+  );
 }
 
 async function contributorIndexRows(name: string, zip?: string, city?: string): Promise<ContributorIndexRow[]> {

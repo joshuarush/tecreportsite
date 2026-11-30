@@ -482,6 +482,7 @@ COPY (
     SELECT
       contributor_name AS source_name,
       UPPER(TRIM(REGEXP_REPLACE(strip_accents(COALESCE(contributor_name, '')), '[^A-Za-z0-9]+', ' ', 'g'))) AS source_name_normalized,
+      UPPER(TRIM(REGEXP_REPLACE(strip_accents(COALESCE(contributor_name_last, '')), '[^A-Za-z0-9]+', ' ', 'g'))) AS source_last_name,
       contributor_zip5,
       contributor_city,
       contributor_state,
@@ -494,10 +495,15 @@ COPY (
     SELECT
       source_name,
       source_name_normalized,
+      source_last_name,
       contributor_zip5,
       contributor_city,
       contributor_state,
       contributor_type,
+      CASE WHEN UPPER(TRIM(contributor_type)) = 'INDIVIDUAL'
+        THEN source_last_name
+        ELSE REGEXP_EXTRACT(source_name_normalized, '^([^ ]+)', 1)
+      END AS last_name_key,
       COUNT(*) AS gift_count,
       SUM(amount) AS total_amount,
       MIN(date) AS first_date,
@@ -505,10 +511,10 @@ COPY (
     FROM base
     GROUP BY ALL
   ), variants AS (
-    SELECT g.*, g.source_name_normalized AS normalized_name
+    SELECT g.*, g.source_name_normalized AS normalized_name, FALSE AS is_alias
     FROM groups g
     UNION
-    SELECT g.*, TRIM(n.name2 || SUBSTR(g.source_name_normalized, LENGTH(n.name1) + 1)) AS normalized_name
+    SELECT g.*, TRIM(n.name2 || SUBSTR(g.source_name_normalized, LENGTH(n.name1) + 1)) AS normalized_name, TRUE AS is_alias
     FROM groups g
     JOIN read_csv_auto('nicknames.csv', header=true, all_varchar=true) n
       ON g.contributor_type = 'INDIVIDUAL'
@@ -516,6 +522,7 @@ COPY (
   )
   SELECT
     normalized_name,
+    last_name_key,
     LIST(DISTINCT source_name) AS source_names,
     CASE WHEN REGEXP_MATCHES(normalized_name, '^[^ ]+ [A-Z] [^ ]+$')
       THEN REGEXP_EXTRACT(normalized_name, '^[^ ]+ ([A-Z]) ', 1) ELSE NULL END AS middle_initial,
@@ -526,13 +533,40 @@ COPY (
     SUM(gift_count) AS gift_count,
     SUM(total_amount) AS total_amount,
     MIN(first_date) AS first_date,
-    MAX(last_date) AS last_date
+    MAX(last_date) AS last_date,
+    -- TRUE only when every row behind this name is a nickname expansion.
+    BOOL_AND(is_alias) AS is_alias
   FROM variants
   WHERE normalized_name <> ''
   GROUP BY ALL
   ORDER BY normalized_name, contributor_zip5, contributor_city, contributor_state
 ) TO 'data/contributor_index.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 8192, WRITE_BLOOM_FILTER false);
+
+-- === SURNAME CONTRIBUTOR SEARCH INDEX ===
+-- Keep the same grouped rows as contributor_index, but put the literal
+-- surname key first so one-word surname searches prune row groups. The
+-- source_names is omitted because the UI displays the normalized name.
+COPY (
+  SELECT
+    last_name_key,
+    normalized_name,
+    middle_initial,
+    contributor_zip5,
+    contributor_city,
+    contributor_state,
+    contributor_type,
+    gift_count,
+    total_amount,
+    first_date,
+    last_date
+  FROM read_parquet('data/contributor_index.parquet')
+  -- Nickname expansions would list one donor several times under a surname.
+  WHERE NOT is_alias
+  ORDER BY last_name_key, total_amount DESC, normalized_name, contributor_zip5,
+    contributor_city, contributor_state
+) TO 'data/contributor_surname_index.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 8192, WRITE_BLOOM_FILTER false);
 
 -- === COMPACT PAYEE SEARCH INDEX ===
 COPY (

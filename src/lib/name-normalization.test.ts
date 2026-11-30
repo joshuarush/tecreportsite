@@ -20,4 +20,10 @@ describe('name normalization', () => {
   test('matches the pipeline normalization fixture', () => {
     for (const row of fixture) expect(normalizeDisplayName(row.input)).toBe(row.key);
   });
+
+  test('matches the SQL key rules for entity prefixes and numeric punctuation', () => {
+    expect(normalizeDisplayName('Acme, LLC #2')).toBe('ACME LLC 2');
+    expect(normalizeDisplayName('  North-Star  PAC ')).toBe('NORTH STAR PAC');
+    expect(normalizeDisplayName('García & Sons')).toBe('GARCIA SONS');
+  });
 });
