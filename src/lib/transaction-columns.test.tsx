@@ -13,6 +13,7 @@ describe('transaction table columns', () => {
       'amount',
       'date',
       'contributor_city',
+      'report_id',
     ]);
   });
 
@@ -23,6 +24,7 @@ describe('transaction table columns', () => {
       'amount',
       'date',
       'category',
+      'report_id',
     ]);
   });
 

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import TopDonorsChart from './TopDonorsChart';
 import ReportTimeline from './ReportTimeline';
 import DataTable, { exportToCSV, type SortState, type Column } from './DataTable';
@@ -12,12 +12,15 @@ import {
   getContributionsForFilerFull,
   getExpendituresForFilerFull,
   getLedgerForFilerFull,
+  getLoansForFiler,
+  getCandidateLinksForFiler,
+  getExpenditureAddress,
   formatCurrency,
   formatDateInt,
 } from '../lib/search';
 import { CONTRIBUTION_COLUMNS, EXPENDITURE_COLUMNS, LEDGER_COLUMNS } from '../lib/transaction-columns';
 import { getPartyTag, type PartyTag } from '../lib/party-tags';
-import type { Filer, Contribution, Expenditure, LedgerTransaction, LatestReport, ReportTimelinePoint, SortParams } from '../lib/search';
+import type { Filer, Contribution, Expenditure, LedgerTransaction, LatestReport, ReportTimelinePoint, SortParams, Loan, CandidateLink, ExpenditureAddress } from '../lib/search';
 
 interface CandidateProfileProps {
   filerId: string;
@@ -29,8 +32,31 @@ interface TopDonor {
   count: number;
 }
 
-type DatePreset = 'all' | '2025' | '2024' | '2023' | '2022' | 'custom';
+type DatePreset = 'all' | 'custom' | string;
 type TransactionTab = 'contributions' | 'expenditures' | 'ledger';
+
+const PARTY_LABELS: Record<string, string> = {
+  DEMOCRAT: 'Democrat',
+  REPUBLICAN: 'Republican',
+  LIBERTARIAN: 'Libertarian',
+  GREEN: 'Green',
+  INDEPENDENT: 'Independent',
+};
+
+function partyLabel(party: string): string {
+  return PARTY_LABELS[party] || 'Untagged';
+}
+
+function ExpenditureDetails({ expenditureId }: { expenditureId: string }) {
+  const [address, setAddress] = useState<ExpenditureAddress | null>(null);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    getExpenditureAddress(expenditureId).then(setAddress).finally(() => setLoading(false));
+  }, [expenditureId]);
+  if (loading) return <span className="text-sm text-slate-500">Loading payee address…</span>;
+  if (!address || (!address.payee_street_1 && !address.payee_city && !address.payee_postal_code)) return <span className="text-sm text-slate-500">No payee address reported.</span>;
+  return <div className="text-sm text-slate-700"><strong>Payee address:</strong> {[address.payee_street_1, address.payee_street_2, [address.payee_city, address.payee_state, address.payee_postal_code].filter(Boolean).join(', ')].filter(Boolean).map((line, index) => <div key={index}>{line}</div>)}</div>;
+}
 
 export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   const [filer, setFiler] = useState<Filer | null>(null);
@@ -40,6 +66,8 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   const [contributions, setContributions] = useState<Contribution[]>([]);
   const [expenditures, setExpenditures] = useState<Expenditure[]>([]);
   const [ledger, setLedger] = useState<LedgerTransaction[]>([]);
+  const [loans, setLoans] = useState<Loan[]>([]);
+  const [candidateLinks, setCandidateLinks] = useState<CandidateLink[]>([]);
   const [contributionsTotal, setContributionsTotal] = useState(0);
   const [expendituresTotal, setExpendituresTotal] = useState(0);
   const [ledgerTotal, setLedgerTotal] = useState(0);
@@ -47,6 +75,9 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   const [contribLoading, setContribLoading] = useState(false);
   const [expendLoading, setExpendLoading] = useState(false);
   const [ledgerLoading, setLedgerLoading] = useState(false);
+  const [transactionsLoaded, setTransactionsLoaded] = useState(false);
+  const [relatedRecordsLoaded, setRelatedRecordsLoaded] = useState(false);
+  const [reportHistoryLoaded, setReportHistoryLoaded] = useState(false);
 
   // Stats from itemized data
   const [totalContributions, setTotalContributions] = useState(0);
@@ -64,6 +95,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   const [customDateTo, setCustomDateTo] = useState('');
   const [filterLoading, setFilterLoading] = useState(false);
   const [filtersApplied, setFiltersApplied] = useState(false);
+  const readyMarked = useRef(false);
 
   const [activeTransactionTab, setActiveTransactionTab] = useState<TransactionTab>('contributions');
   const [contributionSortState, setContributionSortState] = useState<SortState | null>(null);
@@ -73,16 +105,11 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   // Party tagging
   const [partyTag, setPartyTag] = useState<PartyTag | null>(null);
 
-  const getDateRange = useCallback((): { from?: string; to?: string } => {
-    switch (datePreset) {
-      case '2025':
-        return { from: '2025-01-01', to: '2025-12-31' };
-      case '2024':
-        return { from: '2024-01-01', to: '2024-12-31' };
-      case '2023':
-        return { from: '2023-01-01', to: '2023-12-31' };
-      case '2022':
-        return { from: '2022-01-01', to: '2022-12-31' };
+  const getDateRange = useCallback((preset: DatePreset = datePreset): { from?: string; to?: string } => {
+    if (/^\d{4}$/.test(preset)) {
+      return { from: `${preset}-01-01`, to: `${preset}-12-31` };
+    }
+    switch (preset) {
       case 'custom':
         return {
           from: customDateFrom || undefined,
@@ -93,20 +120,21 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
     }
   }, [datePreset, customDateFrom, customDateTo]);
 
+  const latestYear = dataDateRange.latest ? Math.floor(dataDateRange.latest / 10000) : new Date().getFullYear();
+  const yearPresets = Array.from({ length: 4 }, (_, index) => String(latestYear - index));
+
   // Load filer info and latest report (doesn't change with date filter)
   useEffect(() => {
     async function loadFiler() {
       setLoading(true);
       try {
-        const [profileData, report, tag] = await Promise.all([
+        const [profileData, tag] = await Promise.all([
           getFilerById(filerId),
-          getLatestReport(filerId),
           getPartyTag(filerId),
         ]);
         if (profileData) {
           setFiler(profileData.filer);
         }
-        setLatestReport(report);
         setPartyTag(tag);
       } catch (error) {
         console.error('Error loading filer:', error);
@@ -117,41 +145,74 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
     loadFiler();
   }, [filerId]);
 
+  const loadReportHistory = useCallback(async () => {
+    try {
+      const [report, timeline] = await Promise.all([
+        getLatestReport(filerId),
+        getReportTimeline(filerId),
+      ]);
+      setLatestReport(report);
+      setReportTimeline(timeline);
+      setReportHistoryLoaded(true);
+    } catch (error) {
+      console.error('Error loading report history:', error);
+    }
+  }, [filerId]);
+
   // Get the display party (official or user-tagged)
   const displayParty = filer?.party || partyTag?.party;
   const isUserTagged = !filer?.party && !!partyTag;
 
-  // Function to apply filters and load all filtered data
-  const applyFilters = useCallback(async () => {
+  const loadTransactions = useCallback(async () => {
+    if (!filer) return;
+    setFilterLoading(true);
+    try {
+      const { from, to } = getDateRange();
+      const [contribResult, expendResult, ledgerResult] = await Promise.all([
+        getContributionsForFilerFull(filerId, contributionSortState as SortParams | undefined, from, to),
+        getExpendituresForFilerFull(filerId, expenditureSortState as SortParams | undefined, from, to),
+        getLedgerForFilerFull(filerId, ledgerSortState as SortParams | undefined, from, to),
+      ]);
+      setContributions(contribResult.data);
+      setContributionsTotal(contribResult.totalCount);
+      setExpenditures(expendResult.data);
+      setExpendituresTotal(expendResult.totalCount);
+      setLedger(ledgerResult.data);
+      setLedgerTotal(ledgerResult.totalCount);
+      setTransactionsLoaded(true);
+    } catch (error) {
+      console.error('Error loading itemized transactions:', error);
+    } finally {
+      setFilterLoading(false);
+    }
+  }, [filer, filerId, getDateRange, contributionSortState, expenditureSortState, ledgerSortState]);
+
+  const loadRelatedRecords = useCallback(async () => {
+    try {
+      const [filerLoans, links] = await Promise.all([
+        getLoansForFiler(filerId),
+        getCandidateLinksForFiler(filerId),
+      ]);
+      setLoans(filerLoans);
+      setCandidateLinks(links);
+      setRelatedRecordsLoaded(true);
+    } catch (error) {
+      console.error('Error loading related records:', error);
+    }
+  }, [filerId]);
+
+  // Load profile summaries first; itemized transaction files are loaded on demand.
+  const applyFilters = useCallback(async (presetOverride?: DatePreset) => {
     if (!filer) return;
 
     setFilterLoading(true);
 
     try {
-      const { from, to } = getDateRange();
+      const { from, to } = getDateRange(presetOverride);
 
-      const [stats, donors, timeline, contribResult, expendResult, ledgerResult] = await Promise.all([
+      const [stats, donors] = await Promise.all([
         getFilerStatsFiltered(filerId, from, to),
-        getTopDonorsFiltered(filerId, 10, from, to),
-        getReportTimeline(filerId, from, to),
-        getContributionsForFilerFull(
-          filerId,
-          contributionSortState as SortParams | undefined,
-          from,
-          to
-        ),
-        getExpendituresForFilerFull(
-          filerId,
-          expenditureSortState as SortParams | undefined,
-          from,
-          to
-        ),
-        getLedgerForFilerFull(
-          filerId,
-          ledgerSortState as SortParams | undefined,
-          from,
-          to
-        ),
+        getTopDonorsFiltered(filerId, 10, from, to, Boolean(filer.is_conduit)),
       ]);
 
       setTotalContributions(stats.totalContributions);
@@ -160,20 +221,19 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
       setExpenditureCount(stats.expenditureCount);
       setDataDateRange(stats.dateRange);
       setTopDonors(donors);
-      setReportTimeline(timeline);
-      setContributions(contribResult.data);
-      setContributionsTotal(contribResult.totalCount);
-      setExpenditures(expendResult.data);
-      setExpendituresTotal(expendResult.totalCount);
-      setLedger(ledgerResult.data);
-      setLedgerTotal(ledgerResult.totalCount);
       setFiltersApplied(true);
+      if (transactionsLoaded) await loadTransactions();
     } catch (error) {
       console.error('Error applying filters:', error);
     } finally {
       setFilterLoading(false);
     }
-  }, [filer, filerId, getDateRange, contributionSortState, expenditureSortState, ledgerSortState]);
+  }, [filer, filerId, getDateRange, transactionsLoaded, loadTransactions]);
+
+  const handlePresetChange = useCallback((preset: DatePreset) => {
+    setDatePreset(preset);
+    if (preset !== 'custom') void applyFilters(preset);
+  }, [applyFilters]);
 
   // Load initial data when filer is loaded (with default "all" filter)
   useEffect(() => {
@@ -182,9 +242,17 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
     }
   }, [filer, filtersApplied, applyFilters]);
 
+  useEffect(() => {
+    if (!readyMarked.current && filer && filtersApplied) {
+      performance.mark('armadollar:ready');
+      console.info('armadollar:ready');
+      readyMarked.current = true;
+    }
+  }, [filer, filtersApplied]);
+
   // Re-query active profile tables when their sort changes
   useEffect(() => {
-    if (!filer || !filtersApplied) return;
+    if (!filer || !filtersApplied || !transactionsLoaded) return;
 
     async function reloadContributions() {
       setContribLoading(true);
@@ -208,7 +276,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   }, [contributionSortState]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!filer || !filtersApplied) return;
+    if (!filer || !filtersApplied || !transactionsLoaded) return;
 
     async function reloadExpenditures() {
       setExpendLoading(true);
@@ -232,7 +300,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   }, [expenditureSortState]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!filer || !filtersApplied) return;
+    if (!filer || !filtersApplied || !transactionsLoaded) return;
 
     async function reloadLedger() {
       setLedgerLoading(true);
@@ -346,7 +414,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   if (loading) {
     return (
       <div className="space-y-6">
-        <div className="bg-white rounded-xl border border-slate-200 p-8 animate-pulse">
+        <div className="bg-white rounded-xl border border-slate-200 p-8">
           <div className="h-8 bg-slate-200 rounded w-1/3 mb-4"></div>
           <div className="h-4 bg-slate-200 rounded w-1/4 mb-8"></div>
           <div className="grid grid-cols-3 gap-6">
@@ -372,6 +440,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
       <div className="space-y-6">
         {/* Header Card */}
         <div className="bg-white rounded-xl border border-slate-200 p-6">
+          {filer.id === '00059791' && <div className="mb-5 rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">ActBlue Texas is identified as a conduit filer. Its receipts are shown here; statewide and contributor totals exclude these gifts by default because recipient campaigns report them again.</div>}
           <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4">
             <div>
               <h1 className="text-2xl font-bold text-slate-900">{filer.name}</h1>
@@ -392,7 +461,8 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
                           : 'bg-slate-100 text-slate-800'
                     }`}
                   >
-                    {displayParty}
+                    <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
+                    {partyLabel(displayParty)}
                     {isUserTagged && (
                       <span className="text-[10px] opacity-70" title="Tagged by community">
                         (community)
@@ -410,9 +480,16 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
             </div>
             <div className="text-right">
               <p className="text-sm text-slate-500">Filer ID</p>
-              <p className="text-sm font-mono text-slate-700">{filer.id}</p>
+              <p className="filing-tag mt-1">{filer.id}</p>
             </div>
           </div>
+
+          {!reportHistoryLoaded && (
+            <div className="mt-6 border-t border-slate-200 pt-6">
+              <p className="text-sm text-slate-600">Report history and the latest filing are available on demand.</p>
+              <button type="button" onClick={() => void loadReportHistory()} className="mt-3 rounded-lg bg-slate-100 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-200">Load report history</button>
+            </div>
+          )}
 
           {/* Latest Report Summary */}
           {latestReport && (
@@ -426,11 +503,11 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
               <div className="grid grid-cols-2 md:grid-cols-4 gap-6">
                 <div>
                   <p className="text-sm text-slate-500 mb-1">Raised (this period)</p>
-                  <p className="text-xl font-bold text-green-700">{formatCurrency(latestReport.totalContributions)}</p>
+                  <p className="text-xl font-semibold text-slate-900 tabular-nums">{formatCurrency(latestReport.totalContributions)}</p>
                 </div>
                 <div>
                   <p className="text-sm text-slate-500 mb-1">Spent (this period)</p>
-                  <p className="text-xl font-bold text-texas-red">{formatCurrency(latestReport.totalExpenditures)}</p>
+                  <p className="text-xl font-semibold text-slate-900 tabular-nums">{formatCurrency(latestReport.totalExpenditures)}</p>
                 </div>
                 <div>
                   <p className="text-sm text-slate-500 mb-1">Cash on Hand</p>
@@ -455,19 +532,19 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
           {/* Date Filter */}
           <div className="mt-6 pt-6 border-t border-slate-200">
             <div className="flex flex-wrap items-center gap-3">
-              <span className="text-sm font-medium text-slate-700">Filter Data:</span>
+              <span className="text-sm font-medium text-slate-700">Filter data</span>
               <div className="flex flex-wrap gap-2">
-                {(['all', '2025', '2024', '2023', '2022', 'custom'] as DatePreset[]).map((preset) => (
+                {(['all', ...yearPresets, 'custom'] as DatePreset[]).map((preset) => (
                   <button
                     key={preset}
-                    onClick={() => setDatePreset(preset)}
+                    onClick={() => handlePresetChange(preset)}
                     className={`px-3 py-1.5 text-sm rounded-lg transition-colors ${
                       datePreset === preset
                         ? 'bg-texas-blue text-white'
                         : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                     }`}
                   >
-                    {preset === 'all' ? 'All Time' : preset === 'custom' ? 'Custom' : preset}
+                    {preset === 'all' ? 'All time' : preset === 'custom' ? 'Custom range' : preset}
                   </button>
                 ))}
               </div>
@@ -490,54 +567,86 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
                   />
                 </div>
               )}
-              <button
-                onClick={applyFilters}
-                disabled={filterLoading}
-                className="px-4 py-1.5 text-sm font-medium bg-texas-blue text-white rounded-lg hover:bg-blue-900 disabled:opacity-50 transition-colors"
-              >
-                {filterLoading ? 'Loading...' : 'Apply Filters'}
-              </button>
+              {datePreset === 'custom' && (
+                <button
+                  onClick={() => void applyFilters()}
+                  disabled={filterLoading}
+                  className="px-4 py-1.5 text-sm font-medium bg-texas-blue text-white rounded-lg hover:bg-blue-900 disabled:opacity-50 transition-colors"
+                >
+                  {filterLoading ? 'Loading…' : 'Apply range'}
+                </button>
+              )}
             </div>
           </div>
 
           {/* Itemized Data Stats */}
           <div className="mt-6 pt-6 border-t border-slate-200">
             <div className="flex items-center gap-2 mb-4">
-              <h3 className="text-sm font-semibold text-slate-700">Itemized Records</h3>
+              <h3 className="text-sm font-semibold text-slate-700">Itemized records</h3>
               <span className="text-xs text-slate-500">({getDateRangeLabel()})</span>
             </div>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-6">
               <div>
-                <p className="text-sm text-slate-500 mb-1">Total Contributions</p>
-                <p className="text-xl font-bold text-green-700">{formatCurrency(totalContributions)}</p>
+                <p className="text-sm text-slate-500 mb-1">Total contributions</p>
+                <p className="text-xl font-semibold text-slate-900 tabular-nums">{formatCurrency(totalContributions)}</p>
               </div>
               <div>
-                <p className="text-sm text-slate-500 mb-1">Total Expenditures</p>
-                <p className="text-xl font-bold text-texas-red">{formatCurrency(totalExpended)}</p>
+                <p className="text-sm text-slate-500 mb-1">Total expenditures</p>
+                <p className="text-xl font-semibold text-slate-900 tabular-nums">{formatCurrency(totalExpended)}</p>
               </div>
               <div>
-                <p className="text-sm text-slate-500 mb-1"># of Contributions</p>
+                <p className="text-sm text-slate-500 mb-1">Contribution count</p>
                 <p className="text-xl font-bold text-slate-900">{contributionCount.toLocaleString()}</p>
               </div>
               <div>
-                <p className="text-sm text-slate-500 mb-1"># of Expenditures</p>
+                <p className="text-sm text-slate-500 mb-1">Expenditure count</p>
                 <p className="text-xl font-bold text-slate-900">{expenditureCount.toLocaleString()}</p>
               </div>
             </div>
           </div>
         </div>
 
+        {/* Filer address */}
+        {(filer.street_addr1 || filer.city || filer.state || filer.zip5) && (
+          <section className="rounded-xl border border-slate-200 bg-white p-6">
+            <h2 className="text-lg font-semibold text-slate-900">Filer address</h2>
+            <p className="mt-2 text-sm text-slate-700">
+              {[filer.street_addr1, filer.street_addr2, [filer.city, filer.state, filer.zip5 || filer.postal_code].filter(Boolean).join(', ')].filter(Boolean).map((line, index) => <span key={index} className="block">{line}</span>)}
+            </p>
+          </section>
+        )}
+
+        {!relatedRecordsLoaded ? (
+          <section className="rounded-xl border border-slate-200 bg-white p-6">
+            <h2 className="text-lg font-semibold text-slate-900">Related records</h2>
+            <p className="mt-2 text-sm text-slate-600">Loans and spending by other filers are loaded on demand.</p>
+            <button onClick={loadRelatedRecords} className="mt-4 rounded-lg bg-texas-blue px-4 py-2 text-sm font-medium text-white hover:bg-blue-900">Load related records</button>
+          </section>
+        ) : loans.length > 0 && (
+          <section className="rounded-xl border border-slate-200 bg-white p-6">
+            <h2 className="text-lg font-semibold text-slate-900">Loans</h2>
+            <div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-sm text-slate-500"><tr><th className="px-3 py-2">Lender</th><th className="px-3 py-2">Date</th><th className="px-3 py-2 text-right">Amount</th><th className="px-3 py-2">Terms</th></tr></thead><tbody>{loans.map(loan => <tr key={loan.loan_id} className="border-b border-slate-100"><td className="px-3 py-2">{loan.lender_name || 'Unknown'} {loan.is_candidate_loan && <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">Candidate self-loan</span>}</td><td className="px-3 py-2">{formatDateInt(loan.date)}</td><td className="px-3 py-2 text-right font-medium tabular-nums">{formatCurrency(loan.amount)}</td><td className="px-3 py-2 text-slate-600">{loan.interest_rate != null ? `${loan.interest_rate}% interest` : 'Interest not reported'}{loan.maturity_date ? ` · matures ${formatDateInt(loan.maturity_date)}` : ''}</td></tr>)}</tbody></table></div>
+          </section>
+        )}
+
+        {relatedRecordsLoaded && candidateLinks.length > 0 && (
+          <section className="rounded-xl border border-slate-200 bg-white p-6">
+            <h2 className="text-lg font-semibold text-slate-900">Spending by others for/against this candidate</h2>
+            <div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-sm text-slate-500"><tr><th className="px-3 py-2">Spender</th><th className="px-3 py-2">Date</th><th className="px-3 py-2 text-right">Amount</th><th className="px-3 py-2">Description</th></tr></thead><tbody>{candidateLinks.map((link, index) => <tr key={`${link.filer_id}-${link.date}-${link.amount}-${index}`} className="border-b border-slate-100"><td className="px-3 py-2"><a className="text-texas-blue hover:text-blue-700" href={`/candidate?id=${link.filer_id}`}>{link.spender_name || link.filer_id}</a></td><td className="px-3 py-2">{formatDateInt(link.date)}</td><td className="px-3 py-2 text-right font-medium tabular-nums">{formatCurrency(link.amount)}</td><td className="px-3 py-2 text-slate-600">{link.description || '—'}</td></tr>)}</tbody></table></div>
+          </section>
+        )}
+
         {/* Charts Row */}
-        <div className="grid md:grid-cols-2 gap-6">
+        <div className={reportHistoryLoaded ? 'grid gap-6 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]' : ''}>
           <TopDonorsChart donors={topDonors} />
-          <ReportTimeline data={reportTimeline} title="Financial History (from reports)" />
+          {reportHistoryLoaded && <ReportTimeline data={reportTimeline} title="Financial history from reports" />}
         </div>
 
         {/* Transaction Tables */}
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div className="p-6 border-b border-slate-200 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
             <h2 className="text-lg font-semibold text-slate-900">
-              Itemized Transactions
+              Itemized transactions
               {datePreset !== 'all' && (
                 <span className="text-sm font-normal text-slate-500 ml-2">
                   ({datePreset === 'custom' ? 'Custom range' : datePreset})
@@ -561,17 +670,25 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
               ))}
             </div>
           </div>
-          <DataTable
-            columns={activeColumns}
-            data={activeRows as any[]}
-            loading={activeLoading}
-            sortState={activeSortState}
-            onSort={handleSort}
-            onExportCSV={handleExportCSV}
-            rowKey={(row: any) => row.transaction_type ? `${row.transaction_type}-${row.id}` : row.contribution_id || row.expenditure_id || row.id || String(Math.random())}
-            totalCount={activeTotal}
-            emptyMessage={activeEmptyMessage}
-          />
+          {!transactionsLoaded ? (
+            <div className="p-8 text-center">
+              <p className="text-sm text-slate-600">Itemized transaction files are loaded only when you need them.</p>
+              <button type="button" onClick={() => void loadTransactions()} disabled={filterLoading} className="mt-3 rounded-lg bg-texas-blue px-4 py-2 text-sm font-medium text-white hover:bg-blue-900 disabled:opacity-50">
+                {filterLoading ? 'Loading transactions…' : 'Load itemized transactions'}
+              </button>
+            </div>
+          ) : <DataTable
+              columns={activeColumns}
+              data={activeRows as any[]}
+              loading={activeLoading}
+              sortState={activeSortState}
+              onSort={handleSort}
+              onExportCSV={handleExportCSV}
+              rowKey={(row: any) => row.transaction_type ? `${row.transaction_type}-${row.id}` : row.contribution_id || row.expenditure_id || row.id || `${row.date}-${row.amount}-${row.name}`}
+              totalCount={activeTotal}
+              emptyMessage={activeEmptyMessage}
+              renderDetails={activeTransactionTab === 'expenditures' ? (row: Expenditure) => <ExpenditureDetails expenditureId={row.expenditure_id} /> : undefined}
+            />}
         </div>
       </div>
     </DatabaseLoader>

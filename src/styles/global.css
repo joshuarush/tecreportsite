@@ -37,6 +37,37 @@ body {
   @apply bg-white rounded-xl shadow-sm border border-slate-200 p-6;
 }
 
+.filing-tag {
+  @apply inline-flex items-center rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-600;
+}
+
+.data-table-scroll {
+  scrollbar-color: #cbd5e1 transparent;
+  scrollbar-width: thin;
+}
+
+.data-table-scroll .data-table-first-column {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: white;
+  box-shadow: 6px 0 8px -8px rgb(15 23 42 / 0.35);
+}
+
+.data-table-scroll thead .data-table-first-column {
+  z-index: 12;
+  background: #f8fafc;
+}
+
+.data-table-scroll .text-green-700,
+.data-table-scroll .text-texas-red {
+  color: #0f172a !important;
+}
+
+.data-table-scroll [class*="tabular-nums"] {
+  font-variant-numeric: tabular-nums;
+}
+
 /* ============================================
    First-visit tour
    ============================================ */
@@ -51,15 +82,12 @@ body {
 /* Faint ledger rules behind the step content */
 .tour-paper {
   background-color: var(--color-texas-cream);
-  background-image:
-    radial-gradient(120% 60% at 100% 0%, rgb(212 168 75 / 0.12), transparent 60%),
-    repeating-linear-gradient(to bottom, transparent 0 31px, rgb(0 40 104 / 0.045) 31px 32px);
+  background-image: repeating-linear-gradient(to bottom, transparent 0 31px, rgb(0 40 104 / 0.045) 31px 32px);
 }
 
 .tour-band {
-  background-image:
-    radial-gradient(90% 140% at 0% 0%, rgb(255 255 255 / 0.08), transparent 55%),
-    radial-gradient(70% 120% at 100% 100%, rgb(191 13 62 / 0.28), transparent 60%);
+  background-image: none;
+  border-bottom: 1px solid rgb(255 255 255 / 0.14);
 }
 
 .tour-backdrop { animation: tour-fade 240ms ease-out both; }
@@ -78,7 +106,7 @@ body {
 }
 .tour-coin > span { animation: tour-coin-spin 700ms cubic-bezier(0.65, 0, 0.35, 1); }
 
-.tour-stop-pulse { animation: tour-pulse 1.8s ease-out infinite; }
+.tour-stop-pulse { box-shadow: 0 0 0 3px rgb(212 168 75 / 0.2); }
 
 .tour-typed {
   white-space: nowrap;
@@ -95,13 +123,8 @@ body {
 @keyframes tour-type { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
 @keyframes tour-blink { 50% { opacity: 0; } }
 @keyframes tour-coin-spin { 0% { transform: rotateY(0); } 100% { transform: rotateY(360deg); } }
-@keyframes tour-pulse {
-  0% { box-shadow: 0 0 0 0 rgb(212 168 75 / 0.6); }
-  100% { box-shadow: 0 0 0 10px rgb(212 168 75 / 0); }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .tour-backdrop, .tour-sheet, .tour-step-next, .tour-step-prev, .tour-row,
-  .tour-typed, .tour-caret, .tour-stop-pulse, .tour-coin > span { animation: none; }
+  .tour-typed, .tour-caret, .tour-coin > span { animation: none; }
   .tour-coin, .tour-route-fill { transition: none; }
 }

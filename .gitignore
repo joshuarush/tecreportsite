@@ -32,6 +32,7 @@ Thumbs.db
 *.parquet
 *.csv
 data/
+tmp/
 
 # Logs
 *.log

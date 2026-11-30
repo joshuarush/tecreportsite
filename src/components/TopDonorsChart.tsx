@@ -11,7 +11,7 @@ interface TopDonorsChartProps {
   title?: string;
 }
 
-export default function TopDonorsChart({ donors, title = 'Top Donors' }: TopDonorsChartProps) {
+export default function TopDonorsChart({ donors, title = 'Top donors' }: TopDonorsChartProps) {
   if (donors.length === 0) {
     return (
       <div className="bg-white rounded-xl border border-slate-200 p-6">

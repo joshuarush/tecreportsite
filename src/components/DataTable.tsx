@@ -1,4 +1,4 @@
-import { useMemo, useCallback } from 'react';
+import { Fragment, useMemo, useCallback, useState } from 'react';
 
 // ============================================
 // GENERIC DATA TABLE COMPONENT
@@ -32,6 +32,7 @@ interface DataTableProps<T> {
   rowKey: (row: T) => string;
   totalCount?: number;
   resultCap?: number;
+  renderDetails?: (row: T) => React.ReactNode;
 }
 
 function SortIndicator({ direction }: { direction: SortDirection | null }) {
@@ -57,7 +58,7 @@ function LoadingRows({ cols }: { cols: number }) {
   return (
     <>
       {Array.from({ length: 5 }).map((_, rowIdx) => (
-        <tr key={rowIdx} className="animate-pulse">
+        <tr key={rowIdx}>
           {Array.from({ length: cols }).map((_, colIdx) => (
             <td key={colIdx} className="px-4 py-3">
               <div className="h-4 bg-slate-200 rounded w-3/4"></div>
@@ -110,7 +111,9 @@ export default function DataTable<T>({
   rowKey,
   totalCount,
   resultCap = 5000,
+  renderDetails,
 }: DataTableProps<T>) {
+  const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
   const visibleColumns = useMemo(
     () => columns, // all columns passed through; hiding handled via CSS class
     [columns]
@@ -139,7 +142,7 @@ export default function DataTable<T>({
     <div>
       {/* Result count + export bar */}
       <div className="flex items-center justify-between gap-3 px-3 sm:px-4 py-2 bg-slate-50 border-b border-slate-200 text-sm text-slate-600">
-        <span>
+        <span aria-live="polite">
           {loading ? (
             'Searching...'
           ) : (
@@ -161,20 +164,21 @@ export default function DataTable<T>({
             <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
             </svg>
-            Export CSV
+            {isCapped ? 'Export visible rows' : 'Export CSV'}
           </button>
         )}
       </div>
 
       {/* Scrollable table container */}
-      <div className="overflow-auto" style={{ maxHeight }}>
-        <table className="w-full">
+      <div className="data-table-scroll overflow-auto" style={{ maxHeight }}>
+        <table className="w-full min-w-[720px]">
           <thead className="bg-slate-50 sticky top-0 z-10">
             <tr className="border-b border-slate-200 text-left">
-              {visibleColumns.map(col => {
+              {visibleColumns.map((col, columnIndex) => {
                 const isActive = sortState?.column === col.key;
                 const cellClass = [
                   'px-3 sm:px-4 py-3 text-sm font-semibold text-slate-900 whitespace-nowrap transition-colors',
+                  columnIndex === 0 ? 'data-table-first-column' : '',
                   col.sortable !== false ? 'cursor-pointer hover:bg-slate-100 select-none' : '',
                   col.align === 'right' ? 'text-right' : '',
                   col.hidden === 'mobile' ? 'hidden md:table-cell' : '',
@@ -184,17 +188,24 @@ export default function DataTable<T>({
                   <th
                     key={col.key}
                     className={cellClass}
-                    onClick={col.sortable !== false ? () => handleHeaderClick(col.key) : undefined}
+                    scope="col"
+                    aria-sort={isActive ? (sortState!.direction === 'asc' ? 'ascending' : 'descending') : 'none'}
                   >
-                    <span className="flex items-center">
-                      {col.header}
-                      {col.sortable !== false && (
+                    {col.sortable !== false ? (
+                      <button
+                        type="button"
+                        onClick={() => handleHeaderClick(col.key)}
+                        className="flex items-center text-left w-full"
+                        aria-label={`Sort by ${col.header}`}
+                      >
+                        {col.header}
                         <SortIndicator direction={isActive ? sortState!.direction : null} />
-                      )}
-                    </span>
+                      </button>
+                    ) : col.header}
                   </th>
                 );
               })}
+              {renderDetails && <th className="w-10 px-2" scope="col"><span className="sr-only">Details</span></th>}
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
@@ -202,16 +213,18 @@ export default function DataTable<T>({
               <LoadingRows cols={visibleColumns.length} />
             ) : data.length === 0 ? (
               <tr>
-                <td colSpan={visibleColumns.length} className="px-4 py-12 text-center text-slate-500">
+                <td colSpan={visibleColumns.length + (renderDetails ? 1 : 0)} className="px-4 py-12 text-center text-slate-500">
                   {emptyMessage}
                 </td>
               </tr>
             ) : (
               data.map(row => (
+                <Fragment key={rowKey(row)}>
                 <tr key={rowKey(row)} className="hover:bg-slate-50">
-                  {visibleColumns.map(col => {
+                  {visibleColumns.map((col, columnIndex) => {
                     const cellClass = [
                       'px-3 sm:px-4 py-3 text-sm',
+                      columnIndex === 0 ? 'data-table-first-column' : '',
                       col.align === 'right' ? 'text-right whitespace-nowrap' : '',
                       col.hidden === 'mobile' ? 'hidden md:table-cell' : '',
                     ].filter(Boolean).join(' ');
@@ -224,7 +237,10 @@ export default function DataTable<T>({
                       </td>
                     );
                   })}
+                  {renderDetails && <td className="px-2 py-3 text-center"><button type="button" aria-expanded={expandedRows.has(rowKey(row))} aria-label={`${expandedRows.has(rowKey(row)) ? 'Hide' : 'Show'} details`} onClick={() => setExpandedRows(previous => { const next = new Set(previous); const key = rowKey(row); if (next.has(key)) next.delete(key); else next.add(key); return next; })} className="rounded px-2 py-1 text-slate-500 hover:bg-slate-100">{expandedRows.has(rowKey(row)) ? '−' : '+'}</button></td>}
                 </tr>
+                {renderDetails && expandedRows.has(rowKey(row)) && <tr key={`${rowKey(row)}-details`}><td colSpan={visibleColumns.length + 1} className="bg-slate-50 px-4 py-4">{renderDetails(row)}</td></tr>}
+                </Fragment>
               ))
             )}
           </tbody>

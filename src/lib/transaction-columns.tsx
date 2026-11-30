@@ -2,6 +2,7 @@ import type { Column } from '../components/DataTable';
 import {
   formatCurrency,
   formatDate,
+  getTecReportUrl,
   type Contribution,
   type Expenditure,
   type LedgerTransaction,
@@ -14,11 +15,16 @@ export const CONTRIBUTION_COLUMNS: Column<Contribution>[] = [
     render: (row) => (
       <div>
         <a
-          href={`/search/contributors?q=${encodeURIComponent(row.contributor_name || '')}${row.contributor_city ? `&city=${encodeURIComponent(row.contributor_city)}` : ''}`}
+          href={row.contributor_type === 'INDIVIDUAL'
+            ? `/contributor?name=${encodeURIComponent(row.contributor_name || '')}${row.contributor_zip5 ? `&zip=${encodeURIComponent(row.contributor_zip5)}` : ''}`
+            : row.entity_filer_id
+              ? `/candidate?id=${encodeURIComponent(row.entity_filer_id)}`
+            : `/search/contributors?q=${encodeURIComponent(row.contributor_name || '')}${row.contributor_city ? `&city=${encodeURIComponent(row.contributor_city)}` : ''}`}
           className="font-medium text-texas-blue hover:text-blue-700 text-sm block"
         >
           {row.contributor_name || 'Unknown'}
         </a>
+        {row.in_kind && <span className="inline-flex mt-1 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-100 text-amber-800">In-kind</span>}
         {row.contributor_employer && (
           <div className="text-xs text-slate-500">{row.contributor_employer}</div>
         )}
@@ -55,6 +61,15 @@ export const CONTRIBUTION_COLUMNS: Column<Contribution>[] = [
         {row.contributor_state && `, ${row.contributor_state}`}
       </span>
     ),
+  },
+  {
+    key: 'report_id',
+    header: 'Source',
+    sortable: false,
+    render: row => {
+      const url = getTecReportUrl(row.report_id, row.received_date);
+      return url ? <a href={url} target="_blank" rel="noreferrer" className="text-xs text-texas-blue hover:text-blue-700">Report {row.report_id}</a> : <span>—</span>;
+    },
   },
 ];
 
@@ -99,6 +114,15 @@ export const EXPENDITURE_COLUMNS: Column<Expenditure>[] = [
     header: 'Category',
     hidden: 'mobile',
     render: (row) => <span className="text-slate-600">{row.category || '—'}</span>,
+  },
+  {
+    key: 'report_id',
+    header: 'Source',
+    sortable: false,
+    render: row => {
+      const url = getTecReportUrl(row.report_id, row.received_date);
+      return url ? <a href={url} target="_blank" rel="noreferrer" className="text-xs text-texas-blue hover:text-blue-700">Report {row.report_id}</a> : <span>—</span>;
+    },
   },
 ];
 

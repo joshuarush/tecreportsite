@@ -3,8 +3,9 @@ import DataTable, { exportToCSV, type SortState, type Column } from './DataTable
 import DatabaseLoader from './DatabaseLoader';
 import { query as duckdbQuery, waitForInit, formatCurrency, formatDate, type Contribution, type Expenditure } from '../lib/duckdb';
 import { loadTexasGeo, getCitiesInCounty, getCitiesInRegion, type TexasGeoData } from '../lib/texas-geo';
+import { normalizeDisplayName } from '../lib/name-normalization';
 
-type TransactionType = 'contributions' | 'expenditures' | 'both';
+type TransactionType = 'contributions' | 'expenditures';
 
 interface AdvancedFilters {
   transactionType: TransactionType;
@@ -33,6 +34,7 @@ interface AdvancedFilters {
   groupByDonor: boolean;
   minContributions: string;
   minTotalAmount: string;
+  includeConduits: boolean;
 }
 
 interface AggregatedDonor {
@@ -71,6 +73,7 @@ const DEFAULT_FILTERS: AdvancedFilters = {
   groupByDonor: false,
   minContributions: '',
   minTotalAmount: '',
+  includeConduits: false,
 };
 
 const CONTRIBUTOR_TYPES = [
@@ -191,11 +194,16 @@ const CONTRIBUTION_COLUMNS: Column<Contribution>[] = [
     render: (row) => (
       <div>
         <a
-          href={`/search/contributors?q=${encodeURIComponent(row.contributor_name || '')}${row.contributor_city ? `&city=${encodeURIComponent(row.contributor_city)}` : ''}`}
+          href={row.contributor_type === 'INDIVIDUAL'
+            ? `/contributor?name=${encodeURIComponent(row.contributor_name || '')}${row.contributor_zip5 ? `&zip=${encodeURIComponent(row.contributor_zip5)}` : ''}`
+            : row.entity_filer_id
+              ? `/candidate?id=${encodeURIComponent(row.entity_filer_id)}`
+            : `/search/contributors?q=${encodeURIComponent(row.contributor_name || '')}${row.contributor_city ? `&city=${encodeURIComponent(row.contributor_city)}` : ''}`}
           className="font-medium text-texas-blue hover:text-blue-700 text-sm block"
         >
           {row.contributor_name || 'Unknown'}
         </a>
+        {row.in_kind && <span className="inline-flex mt-1 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-100 text-amber-800">In-kind</span>}
         {row.contributor_employer && (
           <div className="text-xs text-slate-500">{row.contributor_employer}</div>
         )}
@@ -215,7 +223,7 @@ const CONTRIBUTION_COLUMNS: Column<Contribution>[] = [
     key: 'amount',
     header: 'Amount',
     align: 'right',
-    render: (row) => <span className="font-medium text-green-700 text-sm">{formatCurrency(row.amount)}</span>,
+    render: (row) => <span className="font-medium text-slate-900 text-sm tabular-nums">{formatCurrency(row.amount)}</span>,
   },
   {
     key: 'date',
@@ -250,7 +258,12 @@ const EXPENDITURE_COLUMNS: Column<Expenditure>[] = [
     header: 'Payee',
     render: (row) => (
       <div>
-        <div className="font-medium text-slate-900 text-sm">{row.payee_name || 'Unknown'}</div>
+        <a
+          href={`/search/payees?q=${encodeURIComponent(row.payee_name || '')}${row.payee_city ? `&city=${encodeURIComponent(row.payee_city)}` : ''}`}
+          className="font-medium text-texas-blue hover:text-blue-700 text-sm block"
+        >
+          {row.payee_name || 'Unknown'}
+        </a>
         {row.description && <div className="text-xs text-slate-500 truncate max-w-xs">{row.description}</div>}
       </div>
     ),
@@ -259,7 +272,7 @@ const EXPENDITURE_COLUMNS: Column<Expenditure>[] = [
     key: 'amount',
     header: 'Amount',
     align: 'right',
-    render: (row) => <span className="font-medium text-texas-red text-sm">{formatCurrency(row.amount)}</span>,
+    render: (row) => <span className="font-medium text-slate-900 text-sm tabular-nums">{formatCurrency(row.amount)}</span>,
   },
   {
     key: 'date',
@@ -297,7 +310,7 @@ const AGGREGATED_COLUMNS: Column<AggregatedDonor>[] = [
     key: 'total_amount',
     header: 'Total Amount',
     align: 'right',
-    render: (row) => <span className="font-medium text-green-700 text-sm">{formatCurrency(row.total_amount)}</span>,
+    render: (row) => <span className="font-medium text-slate-900 text-sm tabular-nums">{formatCurrency(row.total_amount)}</span>,
   },
   {
     key: 'avg_amount',
@@ -319,8 +332,9 @@ export default function AdvancedSearch() {
   const [aggregatedResults, setAggregatedResults] = useState<AggregatedDonor[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
-  const [autoSearch, setAutoSearch] = useState(false);
+  const [urlSearchPending, setUrlSearchPending] = useState(false);
   const [sortState, setSortState] = useState<SortState | null>(null);
   const [expandedSections, setExpandedSections] = useState({
     transaction: true,
@@ -349,34 +363,35 @@ export default function AdvancedSearch() {
     let needsAggregation = false;
     let needsFiler = false;
 
-    if (params.get('party')) { newFilters.party = params.get('party')!; hasParams = true; needsFiler = true; }
-    if (params.get('contributorType')) { newFilters.contributorType = params.get('contributorType')!; hasParams = true; }
-    if (params.get('amountMin')) { newFilters.amountMin = params.get('amountMin')!; hasParams = true; }
-    if (params.get('amountMax')) { newFilters.amountMax = params.get('amountMax')!; hasParams = true; }
-    if (params.get('groupByDonor') === 'true') { newFilters.groupByDonor = true; hasParams = true; needsAggregation = true; }
-    if (params.get('minContributions')) { newFilters.minContributions = params.get('minContributions')!; hasParams = true; needsAggregation = true; }
-    if (params.get('minTotalAmount')) { newFilters.minTotalAmount = params.get('minTotalAmount')!; hasParams = true; needsAggregation = true; }
-    if (params.get('filerType')) { newFilters.filerType = params.get('filerType')!; hasParams = true; needsFiler = true; }
-    if (params.get('name')) { newFilters.name = params.get('name')!; hasParams = true; }
+    const filterKeys: (keyof AdvancedFilters)[] = [
+      'transactionType', 'name', 'nameSearchType', 'searchRecipient', 'amountMin', 'amountMax',
+      'dateFrom', 'dateTo', 'city', 'state', 'zipCode', 'county', 'region', 'employer', 'occupation',
+      'contributorType', 'filerName', 'filerType', 'officeType', 'party', 'district',
+      'expenditureCategory', 'payeeName', 'groupByDonor', 'minContributions', 'minTotalAmount', 'includeConduits',
+    ];
+    for (const key of filterKeys) {
+      const value = params.get(key);
+      if (value === null) continue;
+      if (key === 'transactionType' && value !== 'contributions' && value !== 'expenditures') continue;
+      if (key === 'searchRecipient' || key === 'groupByDonor' || key === 'includeConduits') {
+        if (key === 'searchRecipient') newFilters.searchRecipient = value === 'true';
+        if (key === 'groupByDonor') newFilters.groupByDonor = value === 'true';
+        if (key === 'includeConduits') newFilters.includeConduits = value === 'true';
+      } else {
+        (newFilters[key] as AdvancedFilters[typeof key]) = value;
+      }
+      hasParams = true;
+    }
+    needsAggregation = newFilters.groupByDonor || Boolean(newFilters.minContributions || newFilters.minTotalAmount);
+    needsFiler = Boolean(newFilters.party || newFilters.filerType || newFilters.officeType || newFilters.filerName);
 
     if (hasParams) {
       setFilters(newFilters);
       if (needsAggregation) setExpandedSections(prev => ({ ...prev, aggregation: true }));
       if (needsFiler) setExpandedSections(prev => ({ ...prev, filer: true }));
-      setAutoSearch(true);
+      setUrlSearchPending(true);
     }
   }, []);
-
-  useEffect(() => {
-    if (autoSearch) {
-      setAutoSearch(false);
-      const timer = setTimeout(() => {
-        setHasSearched(true);
-        setLoading(true);
-      }, 100);
-      return () => clearTimeout(timer);
-    }
-  }, [autoSearch]);
 
   const toggleSection = (section: keyof typeof expandedSections) => {
     setExpandedSections((prev) => ({ ...prev, [section]: !prev[section] }));
@@ -393,7 +408,19 @@ export default function AdvancedSearch() {
     setTotalCount(0);
     setHasSearched(false);
     setSortState(null);
+    setError(null);
+    if (typeof window !== 'undefined') window.history.replaceState(null, '', window.location.pathname);
   };
+
+  const syncUrl = useCallback((nextFilters: AdvancedFilters) => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(nextFilters)) {
+      if (value !== '' && value !== false) params.set(key, String(value));
+    }
+    const queryString = params.toString();
+    window.history.replaceState(null, '', `${window.location.pathname}${queryString ? `?${queryString}` : ''}`);
+  }, []);
 
   const escapeSql = (str: string): string => str.replace(/'/g, "''");
   const dateToInt = (dateStr: string): number => parseInt(dateStr.replace(/-/g, ''), 10);
@@ -401,6 +428,7 @@ export default function AdvancedSearch() {
 
   const performSearch = useCallback(async () => {
     setLoading(true);
+    setError(null);
     setHasSearched(true);
 
     try {
@@ -408,14 +436,14 @@ export default function AdvancedSearch() {
 
       const { transactionType } = filters;
 
-      if (transactionType === 'contributions' || transactionType === 'both') {
+      if (transactionType === 'contributions') {
         const conditions: string[] = [];
         const needsJoin = filters.party || filters.filerType || filters.officeType;
         const colPrefix = needsJoin ? 'c.' : '';
 
         if (filters.name) {
           const escapedName = escapeSql(filters.name);
-          if (filters.nameSearchType === 'exact') conditions.push(`${colPrefix}contributor_name ILIKE '${escapedName}'`);
+          if (filters.nameSearchType === 'exact') conditions.push(`${colPrefix}contributor_name_key = '${escapeSql(normalizeDisplayName(filters.name))}'`);
           else if (filters.nameSearchType === 'starts_with') conditions.push(`${colPrefix}contributor_name ILIKE '${escapedName}%'`);
           else conditions.push(`contains(lower(${colPrefix}contributor_name), lower('${escapedName}'))`);
         }
@@ -431,7 +459,7 @@ export default function AdvancedSearch() {
             conditions.push(`${colPrefix}contributor_state = '${escapeSql(filters.state)}'`);
           }
         }
-        if (filters.zipCode) conditions.push(`${colPrefix}contributor_zip LIKE '${escapeSql(filters.zipCode)}%'`);
+        if (filters.zipCode) conditions.push(`${colPrefix}contributor_zip5 LIKE '${escapeSql(filters.zipCode)}%'`);
         if (filters.county) {
           const cities = getCitiesInCounty(filters.county);
           if (cities.length > 0) conditions.push(`UPPER(${colPrefix}contributor_city) IN (${cities.map(c => `'${escapeSql(c)}'`).join(', ')})`);
@@ -447,22 +475,31 @@ export default function AdvancedSearch() {
         if (filters.party) conditions.push(`f.party = '${escapeSql(filters.party)}'`);
         if (filters.filerType) conditions.push(`f.type = '${escapeSql(filters.filerType)}'`);
         if (filters.officeType) conditions.push(`(f.office_sought = '${escapeSql(filters.officeType)}' OR f.office_held = '${escapeSql(filters.officeType)}')`);
+        if (!filters.includeConduits) conditions.push(`${colPrefix}via_conduit_filer = false`);
 
         const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-        const fromClause = needsJoin ? `contributions c JOIN filers f ON c.filer_id = f.id` : `contributions`;
+        const useContributorAccessFile = !needsJoin && Boolean(filters.name) && filters.nameSearchType === 'exact';
+        const fromClause = needsJoin ? `contributions c JOIN filers f ON c.filer_id = f.id` : useContributorAccessFile ? `contributions_by_contributor` : `contributions`;
 
         if (filters.groupByDonor) {
           const havingConditions: string[] = [];
           if (filters.minContributions) havingConditions.push(`COUNT(*) > ${parseInt(filters.minContributions, 10)}`);
-          if (filters.minTotalAmount) havingConditions.push(`SUM(${colPrefix}amount) >= ${parseFloat(filters.minTotalAmount)}`);
+          if (filters.minTotalAmount) havingConditions.push(`SUM(amount) >= ${parseFloat(filters.minTotalAmount)}`);
           const havingClause = havingConditions.length > 0 ? `HAVING ${havingConditions.join(' AND ')}` : '';
 
           const countResult = await duckdbQuery<{ count: number }>(`
-            SELECT COUNT(*) as count FROM (
-              SELECT ${colPrefix}contributor_name
+            WITH normalized AS (
+              SELECT
+                ${colPrefix}contributor_name AS contributor_name,
+                ${colPrefix}amount AS amount,
+                ${colPrefix}date AS date,
+                UPPER(TRIM(regexp_replace(COALESCE(${colPrefix}contributor_name, 'Unknown'), '\\s+', ' ', 'g'))) AS donor_key
               FROM ${fromClause}
               ${whereClause}
-              GROUP BY ${colPrefix}contributor_name
+            )
+            SELECT COUNT(*) as count FROM (
+              SELECT donor_key FROM normalized
+              GROUP BY donor_key
               ${havingClause}
             ) subquery
           `);
@@ -476,17 +513,42 @@ export default function AdvancedSearch() {
           }
 
           const data = await duckdbQuery<AggregatedDonor>(`
-            SELECT
-              ${colPrefix}contributor_name,
-              COUNT(*) as num_contributions,
-              SUM(${colPrefix}amount) as total_amount,
-              AVG(${colPrefix}amount) as avg_amount,
-              MIN(${colPrefix}date) as first_date,
-              MAX(${colPrefix}date) as last_date
-            FROM ${fromClause}
-            ${whereClause}
-            GROUP BY ${colPrefix}contributor_name
-            ${havingClause}
+            WITH normalized AS (
+              SELECT
+                ${colPrefix}contributor_name AS contributor_name,
+                ${colPrefix}amount AS amount,
+                ${colPrefix}date AS date,
+                UPPER(TRIM(regexp_replace(COALESCE(${colPrefix}contributor_name, 'Unknown'), '\\s+', ' ', 'g'))) AS donor_key
+              FROM ${fromClause}
+              ${whereClause}
+            ), representatives AS (
+              SELECT donor_key, contributor_name,
+                ROW_NUMBER() OVER (
+                  PARTITION BY donor_key
+                  ORDER BY COUNT(*) DESC, contributor_name ASC
+                ) AS representative_rank
+              FROM normalized
+              GROUP BY donor_key, contributor_name
+            ), aggregated AS (
+              SELECT donor_key,
+                COUNT(*) as num_contributions,
+                SUM(amount) as total_amount,
+                AVG(amount) as avg_amount,
+                MIN(date) as first_date,
+                MAX(date) as last_date
+              FROM normalized
+              GROUP BY donor_key
+              ${havingClause}
+            )
+            SELECT representatives.contributor_name,
+              aggregated.num_contributions,
+              aggregated.total_amount,
+              aggregated.avg_amount,
+              aggregated.first_date,
+              aggregated.last_date
+            FROM aggregated
+            JOIN representatives ON representatives.donor_key = aggregated.donor_key
+              AND representatives.representative_rank = 1
             ${orderBy}
             LIMIT ${RESULT_CAP}
           `);
@@ -529,7 +591,7 @@ export default function AdvancedSearch() {
 
         if (filters.payeeName || filters.name) {
           const searchName = escapeSql(filters.payeeName || filters.name);
-          if (filters.nameSearchType === 'exact') conditions.push(`${colPrefix}payee_name ILIKE '${searchName}'`);
+          if (filters.nameSearchType === 'exact') conditions.push(`${colPrefix}payee_name_key = '${escapeSql(normalizeDisplayName(filters.payeeName || filters.name))}'`);
           else if (filters.nameSearchType === 'starts_with') conditions.push(`${colPrefix}payee_name ILIKE '${searchName}%'`);
           else conditions.push(`contains(lower(${colPrefix}payee_name), lower('${searchName}'))`);
         }
@@ -545,7 +607,7 @@ export default function AdvancedSearch() {
             conditions.push(`${colPrefix}payee_state = '${escapeSql(filters.state)}'`);
           }
         }
-        if (filters.zipCode) conditions.push(`${colPrefix}payee_zip LIKE '${escapeSql(filters.zipCode)}%'`);
+        if (filters.zipCode) conditions.push(`${colPrefix}payee_zip5 LIKE '${escapeSql(filters.zipCode)}%'`);
         if (filters.county) {
           const cities = getCitiesInCounty(filters.county);
           if (cities.length > 0) conditions.push(`UPPER(${colPrefix}payee_city) IN (${cities.map(c => `'${escapeSql(c)}'`).join(', ')})`);
@@ -561,7 +623,8 @@ export default function AdvancedSearch() {
         if (filters.officeType) conditions.push(`(f.office_sought = '${escapeSql(filters.officeType)}' OR f.office_held = '${escapeSql(filters.officeType)}')`);
 
         const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-        const fromClause = needsJoin ? `expenditures e JOIN filers f ON e.filer_id = f.id` : `expenditures`;
+        const usePayeeAccessFile = !needsJoin && Boolean(filters.payeeName || filters.name) && filters.nameSearchType === 'exact';
+        const fromClause = needsJoin ? `expenditures e JOIN filers f ON e.filer_id = f.id` : usePayeeAccessFile ? `expenditures_by_payee` : `expenditures`;
 
         const countResult = await duckdbQuery<{ count: number }>(`
           SELECT COUNT(*) as count FROM ${fromClause} ${whereClause}
@@ -588,12 +651,14 @@ export default function AdvancedSearch() {
       }
     } catch (error) {
       console.error('Search error:', error);
+      setError(error instanceof Error ? error.message : 'Advanced search failed');
     } finally {
       setLoading(false);
     }
   }, [filters, sortState]);
 
   const handleSearch = () => {
+    syncUrl(filters);
     performSearch();
   };
 
@@ -604,12 +669,11 @@ export default function AdvancedSearch() {
     }
   }, [sortState]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Auto-search from URL params
   useEffect(() => {
-    if (autoSearch && hasSearched) {
-      performSearch();
-    }
-  }, [autoSearch, hasSearched, performSearch]);
+    if (!urlSearchPending) return;
+    setUrlSearchPending(false);
+    performSearch();
+  }, [urlSearchPending, performSearch]);
 
   const handleSort = useCallback((sort: SortState) => {
     setSortState(sort);
@@ -628,11 +692,9 @@ export default function AdvancedSearch() {
   const SectionHeader = ({
     title,
     section,
-    icon,
   }: {
     title: string;
     section: keyof typeof expandedSections;
-    icon: string;
   }) => (
     <button
       type="button"
@@ -640,7 +702,7 @@ export default function AdvancedSearch() {
       className="flex items-center justify-between w-full px-4 py-3 text-left font-semibold text-slate-900 bg-slate-50 hover:bg-slate-100 rounded-lg transition-colors"
     >
       <span className="flex items-center gap-2">
-        <span className="text-lg">{icon}</span>
+        <span className="h-2 w-2 rounded-full bg-texas-blue" aria-hidden="true" />
         {title}
       </span>
       <svg
@@ -668,7 +730,7 @@ export default function AdvancedSearch() {
           <div className="p-4 space-y-4">
             {/* Transaction Type */}
             <div>
-              <SectionHeader title="Transaction Type" section="transaction" icon="📊" />
+              <SectionHeader title="Transaction type" section="transaction" />
               {expandedSections.transaction && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div className="inline-flex w-full rounded-lg border border-slate-200 bg-slate-50 p-1">
@@ -700,7 +762,7 @@ export default function AdvancedSearch() {
 
             {/* Name Search */}
             <div>
-              <SectionHeader title="Name Search" section="name" icon="👤" />
+                <SectionHeader title="Name search" section="name" />
               {expandedSections.name && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div>
@@ -712,10 +774,11 @@ export default function AdvancedSearch() {
                   <div>
                     <label className="block text-sm font-medium text-slate-700 mb-1">Search Mode</label>
                     <select value={filters.nameSearchType} onChange={(e) => updateFilter('nameSearchType', e.target.value as 'contains' | 'exact' | 'starts_with')} className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-texas-blue bg-white">
-                      <option value="contains">Contains</option>
+                      <option value="contains">Contains (slow)</option>
                       <option value="exact">Exact Match</option>
                       <option value="starts_with">Starts With</option>
                     </select>
+                    {filters.nameSearchType === 'contains' && <p className="mt-1 text-xs text-amber-700">Contains searches scan the transaction file. Use Exact Match or Starts With when possible.</p>}
                   </div>
                 </div>
               )}
@@ -723,7 +786,7 @@ export default function AdvancedSearch() {
 
             {/* Amount Range */}
             <div>
-              <SectionHeader title="Amount Range" section="amount" icon="💰" />
+                <SectionHeader title="Amount range" section="amount" />
               {expandedSections.amount && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div className="grid grid-cols-2 gap-3">
@@ -748,7 +811,7 @@ export default function AdvancedSearch() {
 
             {/* Date Range */}
             <div>
-              <SectionHeader title="Date Range" section="date" icon="📅" />
+                <SectionHeader title="Date range" section="date" />
               {expandedSections.date && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div className="grid grid-cols-2 gap-3">
@@ -774,7 +837,7 @@ export default function AdvancedSearch() {
 
             {/* Location Filters */}
             <div>
-              <SectionHeader title="Location" section="location" icon="📍" />
+                <SectionHeader title="Location" section="location" />
               {expandedSections.location && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div>
@@ -819,7 +882,7 @@ export default function AdvancedSearch() {
             {/* Contributor Details */}
             {filters.transactionType !== 'expenditures' && (
               <div>
-                <SectionHeader title="Contributor Details" section="contributor" icon="🏢" />
+                <SectionHeader title="Contributor details" section="contributor" />
                 {expandedSections.contributor && (
                   <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                     <div>
@@ -836,6 +899,11 @@ export default function AdvancedSearch() {
                       <label className="block text-sm font-medium text-slate-700 mb-1">Occupation</label>
                       <input type="text" value={filters.occupation} onChange={(e) => updateFilter('occupation', e.target.value)} placeholder="e.g., Attorney, CEO" className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-texas-blue" />
                     </div>
+                    <label className="flex items-center gap-2 text-sm text-slate-700">
+                      <input type="checkbox" checked={filters.includeConduits} onChange={(e) => updateFilter('includeConduits', e.target.checked)} className="w-4 h-4 text-texas-blue rounded" />
+                      Include gifts received by conduit filers (including ActBlue Texas)
+                    </label>
+                    <p className="text-xs text-slate-500">Default statewide results exclude gifts to ActBlue Texas because those receipts are reported again by the final recipient.</p>
                   </div>
                 )}
               </div>
@@ -843,7 +911,7 @@ export default function AdvancedSearch() {
 
             {/* Filer Filters */}
             <div>
-              <SectionHeader title="Recipient/Filer" section="filer" icon="🏛️" />
+                <SectionHeader title="Recipient/filer" section="filer" />
               {expandedSections.filer && (
                 <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                   <div>
@@ -875,7 +943,7 @@ export default function AdvancedSearch() {
             {/* Expenditure-specific filters */}
             {filters.transactionType === 'expenditures' && (
               <div>
-                <SectionHeader title="Expenditure Details" section="expenditure" icon="💸" />
+                <SectionHeader title="Expenditure details" section="expenditure" />
                 {expandedSections.expenditure && (
                   <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                     <div>
@@ -892,7 +960,7 @@ export default function AdvancedSearch() {
             {/* Aggregation */}
             {filters.transactionType === 'contributions' && (
               <div>
-                <SectionHeader title="Group & Aggregate" section="aggregation" icon="📈" />
+                <SectionHeader title="Group and aggregate" section="aggregation" />
                 {expandedSections.aggregation && (
                   <div className="p-4 space-y-3 border border-slate-200 rounded-lg mt-2">
                     <div className="flex items-center gap-3">
@@ -942,6 +1010,12 @@ export default function AdvancedSearch() {
         {/* Results Table */}
         {hasSearched && (
           <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            {error && (
+              <div role="alert" className="border-b border-red-200 bg-red-50 p-4 text-red-700">
+                <div><strong>Search failed:</strong> {error}</div>
+                <button type="button" onClick={performSearch} disabled={loading} className="mt-2 font-medium underline">Retry</button>
+              </div>
+            )}
             {filters.groupByDonor && filters.transactionType === 'contributions' ? (
               <DataTable
                 columns={AGGREGATED_COLUMNS}
@@ -950,7 +1024,7 @@ export default function AdvancedSearch() {
                 sortState={sortState}
                 onSort={handleSort}
                 onExportCSV={handleExportCSV}
-                rowKey={(row) => row.contributor_name || String(Math.random())}
+                rowKey={(row) => `${row.contributor_name}-${row.first_date}-${row.total_amount}`}
                 totalCount={totalCount}
                 resultCap={RESULT_CAP}
                 emptyMessage="No donors found matching your criteria. Try adjusting your filters."
@@ -963,7 +1037,7 @@ export default function AdvancedSearch() {
                 sortState={sortState}
                 onSort={handleSort}
                 onExportCSV={handleExportCSV}
-                rowKey={(row) => (row as Expenditure).expenditure_id || String(Math.random())}
+                rowKey={(row) => (row as Expenditure).expenditure_id || `${row.filer_id}-${row.date}-${row.amount}-${(row as Expenditure).payee_name}`}
                 totalCount={totalCount}
                 resultCap={RESULT_CAP}
                 emptyMessage="No expenditures found matching your criteria. Try adjusting your filters."
@@ -976,7 +1050,7 @@ export default function AdvancedSearch() {
                 sortState={sortState}
                 onSort={handleSort}
                 onExportCSV={handleExportCSV}
-                rowKey={(row) => (row as Contribution).contribution_id || String(Math.random())}
+                rowKey={(row) => (row as Contribution).contribution_id || `${row.filer_id}-${row.date}-${row.amount}-${(row as Contribution).contributor_name}`}
                 totalCount={totalCount}
                 resultCap={RESULT_CAP}
                 emptyMessage="No contributions found matching your criteria. Try adjusting your filters."

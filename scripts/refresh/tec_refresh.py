@@ -25,7 +25,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,12 +39,25 @@ BUILD_SQL = next(
     SCRIPT_DIR.parent / "build_parquet.sql",
 )
 
-# Table name -> (parquet file, date column used for "data through")
+# Table name -> (parquet file, date column used for "data through", lazy flag)
 TABLES = {
-    "filers": ("filers.parquet", None),
-    "reports": ("reports.parquet", "received_date"),
-    "contributions": ("contributions_2020.parquet", "received_date"),
-    "expenditures": ("expenditures.parquet", "received_date"),
+    "filers": ("filers.parquet", None, False),
+    "reports": ("reports.parquet", "received_date", False),
+    "reports_by_filer": ("reports_by_filer.parquet", "received_date", False),
+    "contributions": ("contributions_2020.parquet", "received_date", False),
+    "expenditures": ("expenditures.parquet", "received_date", False),
+    "loans": ("loans.parquet", "date", False),
+    "candidate_links": ("candidate_links.parquet", "date", False),
+    "pre2020_contributions": ("pre2020_contributions.parquet", "received_date", True),
+    "expenditure_addresses": ("expenditure_addresses.parquet", None, True),
+    "contributor_index": ("contributor_index.parquet", None, True),
+    "contributor_surname_index": ("contributor_surname_index.parquet", None, True),
+    "payee_index": ("payee_index.parquet", None, True),
+    "identity_links": ("identity_links.parquet", None, True),
+    "contributions_by_contributor": ("contributions_by_contributor.parquet", "received_date", True),
+    "expenditures_by_payee": ("expenditures_by_payee.parquet", "received_date", True),
+    "filer_summary": ("filer_summary.parquet", None, False),
+    "filer_top_contributors": ("filer_top_contributors.parquet", None, False),
 }
 
 # A refresh that shrinks any table below this fraction of the previous
@@ -60,13 +72,16 @@ SHRINK_ACCEPT_AFTER_DUMPS = 3
 # is cleared automatically.
 STALE_LOCK_SECONDS = 3 * 3600
 
-# Transaction tables are sorted by filer so per-filer queries in the browser
-# skip unrelated row groups. Sorting is the memory-heavy step, so it runs as
-# its own low-memory pass (the NAS has <4GB RAM).
-SORTED_TABLES = ("contributions", "expenditures")
-SORT_KEYS = "filer_id, date"
-
 REQUIRED_CSVS = ["filers.csv", "cover.csv"]  # globs checked separately
+TRANSACTION_IDS = {
+    "contributions": "contribution_id",
+    "pre2020_contributions": "contribution_id",
+    "expenditures": "expenditure_id",
+    "loans": "loan_id",
+    "candidate_links": "link_id",
+}
+REPORT_LINKED_TABLES = ("contributions", "pre2020_contributions", "expenditures", "loans", "candidate_links")
+CURL_USER_AGENT = "OpenAI File Downloader, XaiImageApiFetch/1.0"
 
 
 def log(msg: str) -> None:
@@ -111,7 +126,7 @@ def which_or_fail(*names: str) -> str:
 def head_source() -> dict:
     """HEAD the TEC zip (following redirects) for freshness metadata."""
     out = subprocess.run(
-        ["curl", "-sIL", "--max-time", "60", TEC_URL],
+        ["curl", "-sIL", "--max-time", "60", "-A", CURL_USER_AGENT, TEC_URL],
         check=True, capture_output=True, text=True,
     ).stdout
     meta = {}
@@ -130,7 +145,7 @@ def download_zip(dest: Path) -> None:
     part = dest.with_suffix(".zip.part")
     run([
         "curl", "-fL", "--retry", "5", "--retry-delay", "15",
-        "-C", "-", "-o", str(part), TEC_URL,
+        "-A", CURL_USER_AGENT, "-C", "-", "-o", str(part), TEC_URL,
     ])
     part.rename(dest)
 
@@ -156,8 +171,16 @@ def build_parquet(duckdb_bin: str, stage: Path, extract: Path) -> Path:
     (stage / "data").mkdir(parents=True)
     csv_link = stage / "csv_source"
     csv_link.symlink_to(extract, target_is_directory=True)
+    # The compact contributor index expands common first-name nicknames while
+    # retaining the original TEC source name for transaction lookups.
+    nickname_source = SCRIPT_DIR / "vendor" / "nicknames.csv"
+    if nickname_source.exists():
+        shutil.copy2(nickname_source, stage / "nicknames.csv")
+    conduits_source = SCRIPT_DIR / "conduits.json"
+    if conduits_source.exists():
+        shutil.copy2(conduits_source, stage / "conduits.json")
 
-    memory = os.environ.get("TEC_DUCKDB_MEMORY", "4GB")
+    memory = os.environ.get("TEC_DUCKDB_MEMORY", "6GB")
     threads = os.environ.get("TEC_DUCKDB_THREADS", "4")
     script = stage / "build.duck"
     script.write_text(
@@ -173,27 +196,9 @@ def build_parquet(duckdb_bin: str, stage: Path, extract: Path) -> Path:
     return stage / "data"
 
 
-def sort_tables(duckdb_bin: str, data_dir: Path, stage: Path) -> None:
-    memory = os.environ.get("TEC_DUCKDB_SORT_MEMORY", "600MB")
-    threads = os.environ.get("TEC_DUCKDB_SORT_THREADS", "1")
-    for table in SORTED_TABLES:
-        path = data_dir / TABLES[table][0]
-        tmp = path.with_suffix(".sorted.parquet")
-        sql = (
-            f"SET memory_limit='{memory}';\n"
-            f"SET threads={threads};\n"
-            f"SET temp_directory='{stage / 'duckdb_tmp'}';\n"
-            f"COPY (FROM read_parquet('{path}') ORDER BY {SORT_KEYS}) "
-            f"TO '{tmp}' (FORMAT PARQUET, COMPRESSION ZSTD);\n"
-        )
-        log(f"sorting {path.name} by {SORT_KEYS}...")
-        subprocess.run([duckdb_bin], input=sql, text=True, check=True, cwd=stage)
-        os.replace(tmp, path)
-
-
 def table_stats(duckdb_bin: str, data_dir: Path) -> dict:
     stats = {}
-    for table, (fname, date_col) in TABLES.items():
+    for table, (fname, date_col, lazy) in TABLES.items():
         path = data_dir / fname
         if not path.exists():
             fail(f"build produced no {fname}")
@@ -211,6 +216,7 @@ def table_stats(duckdb_bin: str, data_dir: Path) -> dict:
             "rows": int(row["rows"]),
             "max_date": int(row["max_date"]) if row.get("max_date") else None,
             "size": path.stat().st_size,
+            "lazy": lazy,
         }
     return stats
 
@@ -223,48 +229,116 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def validate(stats: dict, previous: dict, force: bool, state: dict, source_meta: dict) -> None:
-    problems = []
+def duck_json(duckdb_bin: str, sql: str, cwd: Path) -> dict:
+    out = subprocess.run(
+        [duckdb_bin, "-json", "-c", sql],
+        check=True, capture_output=True, text=True, cwd=cwd,
+    ).stdout
+    rows = json.loads(out)
+    return rows[0] if rows else {}
+
+
+def validate(
+    duckdb_bin: str,
+    data_dir: Path,
+    stats: dict,
+    previous: dict,
+    force: bool,
+    state: dict,
+    source_meta: dict,
+) -> None:
+    shrink_problems = []
+    structural_problems = []
     for table, s in stats.items():
         if s["rows"] == 0:
-            problems.append(f"{table} has 0 rows")
+            structural_problems.append(f"{table} has 0 rows")
         prev = previous.get("tables", {}).get(table)
         if prev and prev.get("rows"):
             ratio = s["rows"] / prev["rows"]
             if ratio < MIN_ROW_RATIO:
-                problems.append(
+                shrink_problems.append(
                     f"{table} shrank {prev['rows']:,} -> {s['rows']:,} ({ratio:.1%})"
                 )
         if prev and s.get("max_date") and prev.get("max_date"):
             if s["max_date"] < prev["max_date"]:
-                problems.append(
+                shrink_problems.append(
                     f"{table} data_through regressed {prev['max_date']} -> {s['max_date']}"
                 )
-    if problems:
-        msg = "; ".join(problems)
-        if force:
-            log(f"WARNING (--force, continuing anyway): {msg}")
-            return
-        # Track which source dumps have failed validation. Saved by the
-        # caller only on failure; a successful run resets state entirely.
-        dumps = state.setdefault("rejected_dumps", [])
-        key = source_meta.get("last_modified") or str(source_meta.get("size"))
-        if key not in dumps:
-            dumps.append(key)
-        if len(dumps) >= SHRINK_ACCEPT_AFTER_DUMPS:
-            log(f"WARNING: accepting after {len(dumps)} consecutive TEC dumps agree: {msg}")
-            return
-        fail(f"validation failed ({len(dumps)}/{SHRINK_ACCEPT_AFTER_DUMPS} dumps): {msg}. "
-             "Will auto-accept if it persists; --force overrides now.")
+
+    current_through = max((s["max_date"] for s in stats.values() if s.get("max_date")), default=None)
+    previous_through = previous.get("data_through")
+    if current_through and previous_through and current_through < previous_through:
+        shrink_problems.append(f"data_through regressed {previous_through} -> {current_through}")
+
+    # Transaction IDs must remain keys. This also catches null IDs, which
+    # COUNT(DISTINCT ...) alone would otherwise hide.
+    for table, id_col in TRANSACTION_IDS.items():
+        path = data_dir / TABLES[table][0]
+        row = duck_json(
+            duckdb_bin,
+            f"SELECT COUNT(*) AS rows, COUNT({id_col}) AS nonnull_ids, "
+            f"COUNT(DISTINCT {id_col}) AS distinct_ids FROM read_parquet('{path}')",
+            data_dir,
+        )
+        if int(row["nonnull_ids"]) != int(row["rows"]) or int(row["distinct_ids"]) != int(row["rows"]):
+            structural_problems.append(
+                f"{table} transaction IDs are not unique/non-null "
+                f"(rows={row['rows']}, nonnull={row['nonnull_ids']}, distinct={row['distinct_ids']})"
+            )
+
+        duplicate = duck_json(
+            duckdb_bin,
+            f"SELECT COALESCE(SUM(n - 1), 0) AS duplicate_excess FROM "
+            f"(SELECT *, COUNT(*) AS n FROM read_parquet('{path}') "
+            "GROUP BY ALL HAVING COUNT(*) > 1)",
+            data_dir,
+        )
+        if int(duplicate["duplicate_excess"]) != 0:
+            structural_problems.append(f"{table} has {duplicate['duplicate_excess']} exact duplicate rows")
+
+    # Every transaction report_id must resolve to a report that survived the
+    # active-report filter used to create reports.parquet.
+    reports = data_dir / TABLES["reports"][0]
+    for table in REPORT_LINKED_TABLES:
+        path = data_dir / TABLES[table][0]
+        row = duck_json(
+            duckdb_bin,
+            f"SELECT COUNT(*) AS missing FROM read_parquet('{path}') t "
+            f"LEFT JOIN read_parquet('{reports}') r ON t.report_id = r.report_id "
+            "WHERE t.report_id IS NULL OR r.report_id IS NULL",
+            data_dir,
+        )
+        if int(row["missing"]) != 0:
+            structural_problems.append(f"{table} has {row['missing']} report_id values missing from active reports")
+
+    if structural_problems:
+        fail("structural validation failed: " + "; ".join(structural_problems))
+
+    if not shrink_problems:
+        state.pop("rejected_dumps", None)
+        return
+    msg = "; ".join(shrink_problems)
+    if force:
+        log(f"WARNING (--force, continuing anyway): {msg}")
+        return
+    dumps = state.setdefault("rejected_dumps", [])
+    key = source_meta.get("last_modified") or str(source_meta.get("size"))
+    if key not in dumps:
+        dumps.append(key)
+    if len(dumps) >= SHRINK_ACCEPT_AFTER_DUMPS:
+        log(f"WARNING: accepting after {len(dumps)} consecutive TEC dumps agree: {msg}")
+        return
+    fail(f"validation failed ({len(dumps)}/{SHRINK_ACCEPT_AFTER_DUMPS} dumps): {msg}. "
+         "Will auto-accept if it persists; --force overrides now.")
 
 
 def build_manifest(stats: dict, source_meta: dict) -> dict:
-    data_through = max(s["max_date"] for s in stats.values() if s["max_date"])
+    data_through = max(s["max_date"] for s in stats.values() if s.get("max_date"))
     combined = hashlib.sha256(
         "".join(s["sha256"] for s in stats.values()).encode()
     ).hexdigest()[:12]
     return {
-        "schema": 1,
+        "schema": 2,
         "version": combined,
         "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "data_through": data_through,
@@ -275,14 +349,26 @@ def build_manifest(stats: dict, source_meta: dict) -> dict:
                 "size": s["size"],
                 "sha256": s["sha256"],
                 "rows": s["rows"],
+                "lazy": s["lazy"],
             }
             for s in stats.values()
         ],
         "stats": {
             "filers": stats["filers"]["rows"],
             "reports": stats["reports"]["rows"],
+            "reports_by_filer": stats["reports_by_filer"]["rows"],
             "contributions": stats["contributions"]["rows"],
             "expenditures": stats["expenditures"]["rows"],
+            "loans": stats["loans"]["rows"],
+            "candidate_links": stats["candidate_links"]["rows"],
+            "contributor_index": stats["contributor_index"]["rows"],
+            "contributor_surname_index": stats["contributor_surname_index"]["rows"],
+            "payee_index": stats["payee_index"]["rows"],
+            "identity_links": stats["identity_links"]["rows"],
+            "contributions_by_contributor": stats["contributions_by_contributor"]["rows"],
+            "expenditures_by_payee": stats["expenditures_by_payee"]["rows"],
+            "filer_summary": stats["filer_summary"]["rows"],
+            "filer_top_contributors": stats["filer_top_contributors"]["rows"],
         },
         "tables": stats,
     }
@@ -291,7 +377,7 @@ def build_manifest(stats: dict, source_meta: dict) -> dict:
 def upload(rclone_bin: str, data_dir: Path, manifest_path: Path) -> None:
     remote = os.environ.get("TEC_R2_REMOTE", "r2tec:tec-data")
     flags = ["--s3-no-check-bucket", "--retries", "3"]
-    for table, (fname, _) in TABLES.items():
+    for table, (fname, _, _) in TABLES.items():
         run([rclone_bin, "copyto", str(data_dir / fname), f"{remote}/{fname}", *flags])
     # Manifest goes last so readers never see a manifest describing
     # parquet files that haven't landed yet.
@@ -344,7 +430,7 @@ def main() -> None:
             return
 
         zip_path = work / "TEC_CF_CSV.zip"
-        if zip_path.exists() and zip_path.stat().st_size == source_meta["size"] and unchanged:
+        if zip_path.exists() and zip_path.stat().st_size == source_meta["size"]:
             log("re-using already-downloaded zip")
         else:
             zip_path.unlink(missing_ok=True)
@@ -360,15 +446,13 @@ def main() -> None:
         # The extracted CSVs (~4GB) aren't needed past this point.
         if not args.keep_work:
             shutil.rmtree(extract_dir, ignore_errors=True)
-        sort_tables(duckdb_bin, new_data, work / "stage")
-
         stats = table_stats(duckdb_bin, new_data)
         for table, s in stats.items():
             log(f"  {table}: {s['rows']:,} rows, through {s['max_date']}, {s['size']:,} bytes")
 
         previous = state.get("manifest", {})
         try:
-            validate(stats, previous, args.force, state, source_meta)
+            validate(duckdb_bin, new_data, stats, previous, args.force, state, source_meta)
         except SystemExit:
             state_path.write_text(json.dumps(state, indent=2))
             raise
@@ -393,7 +477,7 @@ def main() -> None:
             log("skipping upload (--skip-upload)")
         else:
             upload(rclone_bin, final_data, final_data / "manifest.json")
-            log("uploaded 4 parquet files + manifest to R2")
+            log(f"uploaded {len(TABLES)} parquet files + manifest to R2")
 
         state = {"source": source_meta, "manifest": manifest,
                  "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
