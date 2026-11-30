@@ -183,6 +183,13 @@
       "source": "afegpt:web"
     },
     {
+      "filer_id": "00021031",
+      "party": "REPUBLICAN",
+      "name": "Williamson, Barry A. (Mr.)",
+      "tagged_at": "2026-11-30T05:48:17Z",
+      "source": "afegpt:web"
+    },
+    {
       "filer_id": "00021133",
       "party": "DEMOCRAT",
       "name": "Dutton Jr., Harold V. (The Honorable)",
@@ -400,6 +407,13 @@
       "source": "afegpt:sos_ballot"
     },
     {
+      "filer_id": "00036265",
+      "party": "DEMOCRAT",
+      "name": "Pereira, Andres C. (Mr.)",
+      "tagged_at": "2026-11-30T05:48:17Z",
+      "source": "afegpt:web"
+    },
+    {
       "filer_id": "00036281",
       "party": "DEMOCRAT",
       "name": "Hightower, Richard F. (Mr.)",
@@ -580,6 +594,13 @@
       "name": "Darby, Drew (The Honorable)",
       "tagged_at": "2026-11-29T23:30:31Z",
       "source": "afegpt:sos_ballot"
+    },
+    {
+      "filer_id": "00051655",
+      "party": "DEMOCRAT",
+      "name": "Willard, Eric (Mr.)",
+      "tagged_at": "2026-11-30T05:48:17Z",
+      "source": "afegpt:web"
     },
     {
       "filer_id": "00051664",
@@ -783,6 +804,13 @@
       "name": "Mallory Caraway, Barbara L. (Mrs.)",
       "tagged_at": "2026-11-29T23:30:31Z",
       "source": "afegpt:sos_ballot"
+    },
+    {
+      "filer_id": "00057728",
+      "party": "DEMOCRAT",
+      "name": "Morales, Leonard C. (Mr.)",
+      "tagged_at": "2026-11-30T05:48:17Z",
+      "source": "afegpt:web"
     },
     {
       "filer_id": "00057801",
@@ -5776,5 +5804,5 @@
       "source": "afegpt:web"
     }
   ],
-  "lastUpdated": "2026-11-29T23:33:37Z"
+  "lastUpdated": "2026-11-30T05:48:17Z"
 }
