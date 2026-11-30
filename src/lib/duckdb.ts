@@ -104,11 +104,13 @@ async function assertRangeDataServer(fileName: string): Promise<void> {
     headers: { Range: 'bytes=0-0' },
     cache: 'no-store',
   });
-  const contentRange = response.headers.get('Content-Range');
-  const contentLength = response.headers.get('Content-Length');
-  if (response.status !== 206 || !contentRange || !contentLength) {
+  // A 206 proves the server honors Range. Content-Range is only readable
+  // cross-origin when the server lists it in Access-Control-Expose-Headers,
+  // and DuckDB-WASM sizes files from HEAD Content-Length (CORS-safelisted),
+  // so a hidden Content-Range is not fatal.
+  if (response.status !== 206) {
     throw new Error(
-      `Data server must expose byte-range metadata for ${fileName} (expected 206 with Content-Range and Content-Length).`,
+      `Data server must support byte-range requests for ${fileName} (expected 206, got ${response.status}).`,
     );
   }
 }
