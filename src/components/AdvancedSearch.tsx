@@ -591,7 +591,7 @@ export default function AdvancedSearch() {
 
         if (filters.payeeName || filters.name) {
           const searchName = escapeSql(filters.payeeName || filters.name);
-          if (filters.nameSearchType === 'exact') conditions.push(`${colPrefix}payee_name ILIKE '${searchName}'`);
+          if (filters.nameSearchType === 'exact') conditions.push(`${colPrefix}payee_name_key = '${escapeSql(normalizeDisplayName(filters.payeeName || filters.name))}'`);
           else if (filters.nameSearchType === 'starts_with') conditions.push(`${colPrefix}payee_name ILIKE '${searchName}%'`);
           else conditions.push(`contains(lower(${colPrefix}payee_name), lower('${searchName}'))`);
         }
@@ -623,7 +623,8 @@ export default function AdvancedSearch() {
         if (filters.officeType) conditions.push(`(f.office_sought = '${escapeSql(filters.officeType)}' OR f.office_held = '${escapeSql(filters.officeType)}')`);
 
         const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-        const fromClause = needsJoin ? `expenditures e JOIN filers f ON e.filer_id = f.id` : `expenditures`;
+        const usePayeeAccessFile = !needsJoin && Boolean(filters.payeeName || filters.name) && filters.nameSearchType === 'exact';
+        const fromClause = needsJoin ? `expenditures e JOIN filers f ON e.filer_id = f.id` : usePayeeAccessFile ? `expenditures_by_payee` : `expenditures`;
 
         const countResult = await duckdbQuery<{ count: number }>(`
           SELECT COUNT(*) as count FROM ${fromClause} ${whereClause}
@@ -775,10 +776,11 @@ export default function AdvancedSearch() {
                   <div>
                     <label className="block text-sm font-medium text-slate-700 mb-1">Search Mode</label>
                     <select value={filters.nameSearchType} onChange={(e) => updateFilter('nameSearchType', e.target.value as 'contains' | 'exact' | 'starts_with')} className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-texas-blue bg-white">
-                      <option value="contains">Contains</option>
+                      <option value="contains">Contains (slow)</option>
                       <option value="exact">Exact Match</option>
                       <option value="starts_with">Starts With</option>
                     </select>
+                    {filters.nameSearchType === 'contains' && <p className="mt-1 text-xs text-amber-700">Contains searches scan the transaction file. Use Exact Match or Starts With when possible.</p>}
                   </div>
                 </div>
               )}

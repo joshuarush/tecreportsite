@@ -89,7 +89,7 @@ COPY (
   SELECT * EXCLUDE (rn) FROM ranked WHERE rn = 1 AND id IS NOT NULL
   ORDER BY id
 ) TO 'data/filers.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === CONTRIBUTIONS CORE (2020+, active regular reports only) ===
 COPY (
@@ -151,7 +151,7 @@ COPY (
     AND TRY_CAST(NULLIF(TRIM(contributionDt), '') AS INTEGER) >= 20200101
   ORDER BY filer_id, date
 ) TO 'data/contributions_2020.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === PRE-2020 CONTRIBUTIONS (same schema as the core table) ===
 COPY (
@@ -213,7 +213,7 @@ COPY (
     AND TRY_CAST(NULLIF(TRIM(contributionDt), '') AS INTEGER) < 20200101
   ORDER BY filer_id, date
 ) TO 'data/pre2020_contributions.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === EXPENDITURES CORE (active regular reports only) ===
 COPY (
@@ -269,7 +269,7 @@ COPY (
     AND TRY_CAST(NULLIF(TRIM(expendAmount), '') AS DOUBLE) <> 0
   ORDER BY filer_id, date
 ) TO 'data/expenditures.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === PAYEE ADDRESS SIDECAR (same active/nonzero rows as expenditures) ===
 COPY (
@@ -285,7 +285,7 @@ COPY (
     AND TRY_CAST(NULLIF(TRIM(expendAmount), '') AS DOUBLE) <> 0
   ORDER BY expenditure_id
 ) TO 'data/expenditure_addresses.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === LOANS (active reports only) ===
 COPY (
@@ -351,7 +351,7 @@ COPY (
   WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
   ORDER BY filer_id, date
 ) TO 'data/loans.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === CANDIDATE BENEFICIARY LINKS (active reports only) ===
 COPY (
@@ -402,7 +402,7 @@ COPY (
     )
   ORDER BY filer_id, date
 ) TO 'data/candidate_links.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === ACTIVE REPORTS ===
 COPY (
@@ -459,7 +459,18 @@ COPY (
   WHERE COALESCE(NULLIF(TRIM(infoOnlyFlag), ''), 'N') <> 'Y'
   ORDER BY report_id
 ) TO 'data/reports.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
+
+-- Keep the profile's report history narrow and sorted by filer. The full
+-- report table remains available for report-detail features.
+COPY (
+  SELECT filer_id, report_id, form_type, period_start, period_end,
+    filed_date, received_date, total_contributions, total_expenditures,
+    loan_balance, cash_on_hand
+  FROM read_parquet('data/reports.parquet')
+  ORDER BY filer_id, period_end, filed_date, report_id
+) TO 'data/reports_by_filer.parquet'
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === COMPACT CONTRIBUTOR SEARCH INDEX ===
 -- The transaction table keeps the original source name. This small index
@@ -470,7 +481,7 @@ COPY (
   WITH base AS (
     SELECT
       contributor_name AS source_name,
-      UPPER(TRIM(REGEXP_REPLACE(COALESCE(contributor_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS source_name_normalized,
+      UPPER(TRIM(REGEXP_REPLACE(strip_accents(COALESCE(contributor_name, '')), '[^A-Za-z0-9]+', ' ', 'g'))) AS source_name_normalized,
       contributor_zip5,
       contributor_city,
       contributor_state,
@@ -521,12 +532,12 @@ COPY (
   GROUP BY ALL
   ORDER BY normalized_name, contributor_zip5, contributor_city, contributor_state
 ) TO 'data/contributor_index.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === COMPACT PAYEE SEARCH INDEX ===
 COPY (
   SELECT
-    UPPER(TRIM(REGEXP_REPLACE(COALESCE(payee_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS normalized_name,
+    UPPER(TRIM(REGEXP_REPLACE(strip_accents(COALESCE(payee_name, '')), '[^A-Za-z0-9]+', ' ', 'g'))) AS normalized_name,
     LIST(DISTINCT payee_name) AS source_names,
     payee_zip5,
     payee_city,
@@ -541,7 +552,7 @@ COPY (
   GROUP BY normalized_name, payee_zip5, payee_city, payee_state, payee_type
   ORDER BY normalized_name, payee_zip5, payee_city, payee_state
 ) TO 'data/payee_index.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === CONTRIBUTOR IDENTITY LINKS ===
 -- A link is emitted only for an exact normalized name match and compatible
@@ -601,25 +612,25 @@ COPY (
   WHERE c.normalized_name <> ''
   ORDER BY link_type, source_name, target_name
 ) TO 'data/identity_links.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === ACCESS-PATTERN COPIES ===
 -- These retain the transaction schema and add the same normalized key used by
 -- src/lib/name-normalization.ts. Literal key/ZIP predicates let DuckDB skip
 -- row groups instead of applying a function to the sorted column.
 COPY (
-  SELECT c.*, UPPER(TRIM(REGEXP_REPLACE(COALESCE(c.contributor_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS contributor_name_key
+  SELECT c.*, UPPER(TRIM(REGEXP_REPLACE(strip_accents(COALESCE(c.contributor_name, '')), '[^A-Za-z0-9]+', ' ', 'g'))) AS contributor_name_key
   FROM read_parquet('data/contributions_2020.parquet') c
-  ORDER BY contributor_zip5, contributor_name_key, date
+  ORDER BY contributor_name_key, contributor_zip5, date
 ) TO 'data/contributions_by_contributor.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 COPY (
-  SELECT e.*, UPPER(TRIM(REGEXP_REPLACE(COALESCE(e.payee_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS payee_name_key
+  SELECT e.*, UPPER(TRIM(REGEXP_REPLACE(strip_accents(COALESCE(e.payee_name, '')), '[^A-Za-z0-9]+', ' ', 'g'))) AS payee_name_key
   FROM read_parquet('data/expenditures.parquet') e
   ORDER BY payee_zip5, payee_name_key, date
 ) TO 'data/expenditures_by_payee.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === FILER SUMMARY ===
 COPY (
@@ -643,13 +654,13 @@ COPY (
   GROUP BY filer_id, SUBSTR(CAST(date AS VARCHAR), 1, 4)
   ORDER BY filer_id, year, summary_kind, contributor_type
 ) TO 'data/filer_summary.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);
 
 -- === FILER TOP CONTRIBUTORS ===
 COPY (
   WITH grouped AS (
     SELECT filer_id,
-      UPPER(TRIM(REGEXP_REPLACE(COALESCE(contributor_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS contributor_name_key,
+      UPPER(TRIM(REGEXP_REPLACE(strip_accents(COALESCE(contributor_name, '')), '[^A-Za-z0-9]+', ' ', 'g'))) AS contributor_name_key,
       ANY_VALUE(contributor_name) AS contributor_name,
       SUM(amount) AS total_amount, COUNT(*) AS gift_count,
       MIN(date) AS first_date, MAX(date) AS last_date,
@@ -663,7 +674,7 @@ COPY (
   )
   SELECT filer_id, rank, contributor_name_key, contributor_name, total_amount, gift_count,
     first_date, last_date, via_conduit_filer
-  FROM ranked WHERE rank <= 200
+  FROM ranked WHERE rank <= 10
   ORDER BY filer_id, rank
 ) TO 'data/filer_top_contributors.parquet'
-  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768);
+  (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 32768, WRITE_BLOOM_FILTER false);

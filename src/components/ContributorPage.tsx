@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DatabaseLoader from './DatabaseLoader';
 import DataTable, { type Column } from './DataTable';
 import {
@@ -55,6 +55,7 @@ export default function ContributorPage({ initialName, initialZip }: Props) {
   const [data, setData] = useState<ContributorPageData | null>(null);
   const [loading, setLoading] = useState(Boolean(initialName));
   const [error, setError] = useState<string | null>(null);
+  const readyMarked = useRef(false);
 
   const load = useCallback(async () => {
     if (!name.trim()) return;
@@ -80,6 +81,14 @@ export default function ContributorPage({ initialName, initialZip }: Props) {
   }, [initialName]);
 
   useEffect(() => { if (name) void load(); }, [name]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!readyMarked.current && data && !loading) {
+      performance.mark('armadollar:ready');
+      console.info('armadollar:ready');
+      readyMarked.current = true;
+    }
+  }, [data, loading]);
 
   const groups = useMemo(() => {
     const byMiddle = new Map<string, Contribution[]>();

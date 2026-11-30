@@ -22,6 +22,7 @@ export interface DataManifest {
   stats: {
     filers: number;
     reports: number;
+    reports_by_filer?: number;
     contributions: number;
     expenditures: number;
     loans?: number;
@@ -45,6 +46,7 @@ interface ParquetFileEntry {
 const FALLBACK_PARQUET_FILES: ParquetFileEntry[] = [
   { name: 'filers.parquet', size: 0 },
   { name: 'reports.parquet', size: 0 },
+  { name: 'reports_by_filer.parquet', size: 0 },
   { name: 'expenditures.parquet', size: 0 },
   { name: 'contributions_2020.parquet', size: 0 },
   { name: 'loans.parquet', size: 0 },
@@ -126,6 +128,7 @@ const queryPromises = new Map<string, Promise<unknown[]>>();
 let availableParquetFiles = new Set<string>();
 const createdLazyViews = new Set<string>();
 const lazyViewPromises = new Map<string, Promise<boolean>>();
+let filersViewPromise: Promise<boolean> | null = null;
 
 // Initialization status tracking
 export type InitStatus =
@@ -367,69 +370,10 @@ async function initDuckDB(): Promise<void> {
         await db.registerFileURL(file.name, versionedUrl, duckdb.DuckDBDataProtocol.HTTP, false);
       }
 
-      const partyTagsValues = await getAllPartyTags()
-        .then(buildPartyTagsValuesSql)
-        .catch((error) => {
-          console.warn('Party tags unavailable during DuckDB initialization:', error);
-          return null;
-        });
-
-      const partyTagsCte = partyTagsValues
-        ? `party_tags(filer_id, party) AS (
-          VALUES ${partyTagsValues}
-        )`
-        : `party_tags(filer_id, party) AS (
-          SELECT NULL::VARCHAR AS filer_id, NULL::VARCHAR AS party WHERE false
-        )`;
-
-      // Create views with compatibility aliases
-      await connection.query(`
-        CREATE VIEW IF NOT EXISTS filers AS
-        WITH ${partyTagsCte}
-        SELECT
-          f.* EXCLUDE (party),
-          COALESCE(
-            CASE
-              WHEN f.party IN ('REPUBLICAN', 'DEMOCRAT', 'LIBERTARIAN', 'GREEN', 'INDEPENDENT')
-                THEN f.party
-              ELSE NULL
-            END,
-            pt.party
-          ) AS party,
-          COALESCE(district_held, district_sought) as office_district
-        FROM read_parquet('filers.parquet') f
-        LEFT JOIN party_tags pt ON f.id = pt.filer_id
-        -- TEC lists a filer once per filer type (e.g. GPAC -> MPAC conversions),
-        -- so one id can have several rows. Keep the current registration so
-        -- joins against transactions don't double-count.
-        QUALIFY ROW_NUMBER() OVER (
-          PARTITION BY f.id
-          ORDER BY (f.effective_stop IS NULL) DESC,
-                   f.effective_start DESC NULLS LAST,
-                   f.name
-        ) = 1;
-      `);
-
-      await connection.query(`
-        CREATE VIEW IF NOT EXISTS reports AS
-        SELECT * FROM read_parquet('reports.parquet');
-      `);
-
       availableParquetFiles = new Set(parquetFiles.map(file => file.name));
       // Keep the optional/lazy tables out of startup. Creating a Parquet view
       // causes this DuckDB-WASM build to inspect the complete remote file;
       // defer those views until the corresponding feature is actually used.
-      for (const [viewName, fileName] of Object.entries({
-        loans: 'loans.parquet',
-        candidate_links: 'candidate_links.parquet',
-        filer_summary: 'filer_summary.parquet',
-        filer_top_contributors: 'filer_top_contributors.parquet',
-      })) {
-        if (availableParquetFiles.has(fileName)) {
-          await connection.query(`CREATE VIEW IF NOT EXISTS ${viewName} AS SELECT * FROM read_parquet('${fileName}');`);
-        }
-      }
-
       initialized = true;
       setProgress({ status: 'ready' });
       console.log('DuckDB-WASM initialized successfully');
@@ -466,6 +410,46 @@ async function ensureParquetView(viewName: string, fileName: string): Promise<bo
   return true;
 }
 
+async function ensureFilersView(): Promise<boolean> {
+  await initDuckDB();
+  if (!connection || !availableParquetFiles.has('filers.parquet')) return false;
+  if (!filersViewPromise) {
+    filersViewPromise = (async () => {
+      const partyTagsValues = await getAllPartyTags()
+        .then(buildPartyTagsValuesSql)
+        .catch((error) => {
+          console.warn('Party tags unavailable:', error);
+          return null;
+        });
+      const partyTagsCte = partyTagsValues
+        ? `party_tags(filer_id, party) AS (VALUES ${partyTagsValues})`
+        : `party_tags(filer_id, party) AS (SELECT NULL::VARCHAR AS filer_id, NULL::VARCHAR AS party WHERE false)`;
+      await connection!.query(`
+        CREATE VIEW IF NOT EXISTS filers AS
+        WITH ${partyTagsCte}
+        SELECT f.* EXCLUDE (party),
+          COALESCE(CASE WHEN f.party IN ('REPUBLICAN', 'DEMOCRAT', 'LIBERTARIAN', 'GREEN', 'INDEPENDENT') THEN f.party END, pt.party) AS party,
+          COALESCE(district_held, district_sought) AS office_district
+        FROM read_parquet('filers.parquet') f
+        LEFT JOIN party_tags pt ON f.id = pt.filer_id
+        QUALIFY ROW_NUMBER() OVER (
+          PARTITION BY f.id
+          ORDER BY (f.effective_stop IS NULL) DESC, f.effective_start DESC NULLS LAST, f.name
+        ) = 1;
+      `);
+      return true;
+    })();
+  }
+  return filersViewPromise;
+}
+
+async function contributorSearchView(_normalizedName: string): Promise<string | null> {
+  await initDuckDB();
+  return (await ensureParquetView('contributions_by_contributor', 'contributions_by_contributor.parquet'))
+    ? 'contributions_by_contributor'
+    : null;
+}
+
 // Execute a query and return results
 export async function query<T = Record<string, unknown>>(sql: string): Promise<T[]> {
   const existing = queryPromises.get(sql);
@@ -486,11 +470,19 @@ async function runQuery<T = Record<string, unknown>>(sql: string): Promise<T[]> 
   // Main transaction tables are deliberately opened only when a feature
   // actually asks for them. This prevents startup from reading 500+ MB of
   // remote Parquet just to create a view.
-  if (/\bcontributions\b/.test(sql)) await ensureParquetView('contributions', 'contributions_2020.parquet');
-  if (/\bexpenditures\b/.test(sql)) await ensureParquetView('expenditures', 'expenditures.parquet');
-  if (/\bpre2020_contributions\b/.test(sql)) await ensureParquetView('pre2020_contributions', 'pre2020_contributions.parquet');
-  if (/\bcontributions_by_contributor\b/.test(sql)) await ensureParquetView('contributions_by_contributor', 'contributions_by_contributor.parquet');
-  if (/\bexpenditures_by_payee\b/.test(sql)) await ensureParquetView('expenditures_by_payee', 'expenditures_by_payee.parquet');
+  // Match table references, not string literals such as summary_kind =
+  // 'contributions'. The latter used to open the 436 MB transaction file
+  // during an otherwise compact summary query.
+  if (/(?:FROM|JOIN)\s+contributions\b/i.test(sql)) await ensureParquetView('contributions', 'contributions_2020.parquet');
+  if (/(?:FROM|JOIN)\s+expenditures\b/i.test(sql)) await ensureParquetView('expenditures', 'expenditures.parquet');
+  if (/(?:FROM|JOIN)\s+reports\b/i.test(sql)) await ensureParquetView('reports', 'reports.parquet');
+  if (/(?:FROM|JOIN)\s+pre2020_contributions\b/i.test(sql)) await ensureParquetView('pre2020_contributions', 'pre2020_contributions.parquet');
+  if (/(?:FROM|JOIN)\s+contributions_by_contributor\b/i.test(sql)) await ensureParquetView('contributions_by_contributor', 'contributions_by_contributor.parquet');
+  if (/(?:FROM|JOIN)\s+expenditures_by_payee\b/i.test(sql)) await ensureParquetView('expenditures_by_payee', 'expenditures_by_payee.parquet');
+  if (/(?:FROM|JOIN)\s+reports_by_filer\b/i.test(sql)) await ensureParquetView('reports_by_filer', 'reports_by_filer.parquet');
+  if (/(?:FROM|JOIN)\s+filers\b/i.test(sql)) await ensureFilersView();
+  if (/(?:FROM|JOIN)\s+filer_summary\b/i.test(sql)) await ensureParquetView('filer_summary', 'filer_summary.parquet');
+  if (/(?:FROM|JOIN)\s+filer_top_contributors\b/i.test(sql)) await ensureParquetView('filer_top_contributors', 'filer_top_contributors.parquet');
 
   const result = await connection.query(sql);
   return result.toArray().map(row => row.toJSON() as T);
@@ -596,19 +588,23 @@ export async function searchContributions(
   const { page, pageSize, sort } = pagination;
   const offset = (page - 1) * pageSize;
   const conditions: string[] = [];
-  const useContributorAccessFile = availableParquetFiles.has('contributions_by_contributor.parquet') && Boolean(filters.query || filters.zipCode);
-  const tableName = useContributorAccessFile ? 'contributions_by_contributor' : 'contributions';
+  const normalizedQuery = filters.query ? normalizeDisplayName(filters.query) : '';
+  const contributorView = normalizedQuery ? await contributorSearchView(normalizedQuery) : null;
+  const useContributorAccessFile = Boolean(contributorView);
+  const tableName = contributorView || 'contributions';
 
   if (filters.query) {
-    const indexed = await contributorIndexRows(filters.query, filters.zipCode);
-    const sourceNames = indexSourceNames(indexed);
-    const nameKeys = Array.from(new Set([normalizeDisplayName(filters.query), ...sourceNames.map(normalizeDisplayName)].filter(Boolean)));
-    if (useContributorAccessFile && nameKeys.length > 0) {
-      conditions.push(`contributor_name_key IN (${sqlStringList(nameKeys)})`);
-    } else if (sourceNames.length > 0) {
-      conditions.push(`contributor_name IN (${sqlStringList(sourceNames)})`);
+    if (useContributorAccessFile && normalizedQuery) {
+      // The access file is sorted by this exact key. Keep the normal UI path
+      // to one equality predicate so DuckDB can prune row groups without
+      // first scanning the much wider contributor index.
+      conditions.push(`contributor_name_key = '${escapeSql(normalizedQuery)}'`);
     } else {
-      conditions.push(`contains(lower(contributor_name), lower('${escapeSql(filters.query)}'))`);
+      const indexed = await contributorIndexRows(filters.query, filters.zipCode);
+      const sourceNames = indexSourceNames(indexed);
+      conditions.push(sourceNames.length
+        ? `contributor_name IN (${sqlStringList(sourceNames)})`
+        : `contains(lower(contributor_name), lower('${escapeSql(filters.query)}'))`);
     }
   }
   if (filters.dateFrom) {
@@ -844,7 +840,7 @@ export async function getLatestReport(filerId: string): Promise<LatestReport | n
   }>(`
     SELECT report_id, form_type, period_start, period_end, filed_date,
            total_contributions, total_expenditures, cash_on_hand, loan_balance
-    FROM reports
+    FROM reports_by_filer
     WHERE filer_id = '${escapeSql(filerId)}'
     ORDER BY period_end DESC, filed_date DESC
     LIMIT 1
@@ -1126,7 +1122,7 @@ export async function getReportTimeline(
   }>(`
     SELECT period_start, period_end, total_contributions, total_expenditures,
            cash_on_hand, loan_balance
-    FROM reports
+    FROM reports_by_filer
     WHERE ${conditions.join(' AND ')}
     -- Some older filings were re-filed without TEC flagging the original as
     -- superseded; keep only the latest copy of each period.
@@ -1153,11 +1149,26 @@ export async function getTopDonorsFiltered(
   filerId: string,
   limit: number = 10,
   dateFrom?: string,
-  dateTo?: string
+  dateTo?: string,
+  includeConduits = false,
 ): Promise<{ name: string; total: number; count: number }[]> {
   await initDuckDB();
 
+  if (!dateFrom && !dateTo && await ensureParquetView('filer_top_contributors', 'filer_top_contributors.parquet')) {
+    const compact = await query<{ contributor_name: string; total_amount: number; gift_count: number }>(`
+      SELECT contributor_name, total_amount, gift_count
+      FROM filer_top_contributors
+      WHERE filer_id = '${escapeSql(filerId)}'${includeConduits ? '' : ' AND via_conduit_filer = false'}
+      ORDER BY rank
+      LIMIT ${limit}
+    `);
+    if (compact.length) {
+      return compact.map(row => ({ name: row.contributor_name, total: Number(row.total_amount), count: Number(row.gift_count) }));
+    }
+  }
+
   const conditions = [`filer_id = '${escapeSql(filerId)}'`];
+  if (!includeConduits) conditions.push('via_conduit_filer = false');
   if (dateFrom) conditions.push(`date >= ${dateToInt(dateFrom)}`);
   if (dateTo) conditions.push(`date <= ${dateToInt(dateTo)}`);
 
@@ -1207,6 +1218,33 @@ export async function getFilerStatsFiltered(
   dateRange: { earliest: number | null; latest: number | null };
 }> {
   await initDuckDB();
+
+  if (!dateFrom && !dateTo && await ensureParquetView('filer_summary', 'filer_summary.parquet')) {
+    const summary = await query<{ total: number; count: number; expenditures: number; expenditure_count: number; earliest: number; latest: number }>(`
+      SELECT
+        COALESCE(SUM(contribution_total), 0) AS total,
+        COALESCE(SUM(contribution_count), 0) AS count,
+        COALESCE(SUM(expenditure_total), 0) AS expenditures,
+        COALESCE(SUM(expenditure_count), 0) AS expenditure_count,
+        MIN(first_date) AS earliest,
+        MAX(last_date) AS latest
+      FROM filer_summary
+      WHERE filer_id = '${escapeSql(filerId)}' AND summary_kind IN ('contributions', 'expenditures')
+    `);
+    const row = summary[0];
+    if (row) {
+      return {
+        totalContributions: Number(row.total || 0),
+        totalExpended: Number(row.expenditures || 0),
+        contributionCount: Number(row.count || 0),
+        expenditureCount: Number(row.expenditure_count || 0),
+        dateRange: {
+          earliest: row.earliest ? Number(row.earliest) : null,
+          latest: row.latest ? Number(row.latest) : null,
+        },
+      };
+    }
+  }
 
   const conditions = [`filer_id = '${escapeSql(filerId)}'`];
   if (dateFrom) conditions.push(`date >= ${dateToInt(dateFrom)}`);
@@ -1375,53 +1413,132 @@ export async function getContributorPageData(
   options: { city?: string; employer?: string; includePre2020?: boolean; includeConduits?: boolean } = {},
 ): Promise<ContributorPageData> {
   await initDuckDB();
-  const rows = await contributorIndexRows(name, zip, options.city);
-  const sourceNames = indexSourceNames(rows);
   const normalized = normalizeDisplayName(name);
-  const nameKeys = Array.from(new Set([normalized, ...sourceNames.map(normalizeDisplayName)].filter(Boolean)));
-  const sourceCondition = `contributor_name_key IN (${sqlStringList(nameKeys)})`;
+  const sourceNames = [name];
+  const contributorView = normalized ? await contributorSearchView(normalized) : null;
+  const sourceCondition = `contributor_name_key = '${escapeSql(normalized)}'`;
   const conditions = [sourceCondition];
   if (zip) conditions.push(`contributor_zip5 = '${escapeSql(zip)}'`);
   if (options.city) conditions.push(`UPPER(contributor_city) = UPPER('${escapeSql(options.city)}')`);
   if (options.employer) conditions.push(`contains(lower(COALESCE(contributor_employer, '')), lower('${escapeSql(options.employer)}'))`);
-  const baseWhere = conditions.join(' AND ');
-  if (!options.includeConduits) conditions.push('via_conduit_filer = false');
-  const where = conditions.join(' AND ');
-  const tableSql = options.includePre2020
-    ? `(SELECT * FROM contributions_by_contributor UNION ALL SELECT *, UPPER(TRIM(REGEXP_REPLACE(COALESCE(contributor_name, ''), '[^A-Za-z0-9]+', ' ', 'g'))) AS contributor_name_key FROM pre2020_contributions)`
-    : 'contributions_by_contributor';
+  const matchWhere = conditions.join(' AND ');
+  let tableSql = options.includePre2020
+    ? `(SELECT * FROM ${contributorView || 'contributions_by_contributor'} UNION ALL SELECT *, UPPER(TRIM(REGEXP_REPLACE(strip_accents(COALESCE(contributor_name, '')), '[^A-Za-z0-9]+', ' ', 'g'))) AS contributor_name_key FROM pre2020_contributions)`
+    : contributorView || 'contributions_by_contributor';
   if (options.includePre2020 && !(await ensureParquetView('pre2020_contributions', 'pre2020_contributions.parquet'))) {
     throw new Error('Pre-2020 records are not available in this data release.');
   }
+  const where = options.includeConduits ? matchWhere : `${matchWhere} AND via_conduit_filer = false`;
+  let stats: { total: number; gifts: number; first_date: number | null; last_date: number | null }[];
+  let excludedConduit: { gifts: number }[];
+  let recipients: ContributorRecipientSummary[];
+  let yearly: { year: string; total: number }[];
+  let variants: { employer: string; occupation: string; count: number }[];
+  let transactions: Contribution[];
+  let capped: boolean;
 
-  const stats = await query<{ total: number; gifts: number; first_date: number; last_date: number }>(`
-    SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS gifts, MIN(date) AS first_date, MAX(date) AS last_date
-    FROM ${tableSql} WHERE ${where}
-  `);
-  const excludedConduit = await query<{ gifts: number }>(`
-    SELECT COUNT(*) AS gifts FROM ${tableSql} WHERE ${baseWhere} AND via_conduit_filer = true
-  `).catch(() => [{ gifts: 0 }]);
-  const recipients = await query<ContributorRecipientSummary>(`
-    SELECT c.filer_id, MAX(c.filer_name) AS filer_name, MAX(f.party) AS party,
-      COUNT(*) AS gifts, SUM(c.amount) AS total, MIN(c.date) AS first_date, MAX(c.date) AS last_date
-    FROM ${tableSql} c LEFT JOIN filers f ON c.filer_id = f.id
-    WHERE ${where}
-    GROUP BY c.filer_id ORDER BY total DESC
-  `);
-  const yearly = await query<{ year: string; total: number }>(`
-    SELECT SUBSTR(CAST(date AS VARCHAR), 1, 4) AS year, SUM(amount) AS total
-    FROM ${tableSql} WHERE ${where} GROUP BY year ORDER BY year
-  `);
-  const variants = await query<{ employer: string; occupation: string; count: number }>(`
-    SELECT COALESCE(NULLIF(TRIM(contributor_employer), ''), 'Not reported') AS employer,
-      COALESCE(NULLIF(TRIM(contributor_occupation), ''), 'Not reported') AS occupation,
-      COUNT(*) AS count FROM ${tableSql} WHERE ${where}
-    GROUP BY employer, occupation ORDER BY count DESC LIMIT 50
-  `);
-  const transactions = await query<Contribution>(`
-    SELECT * FROM ${tableSql} WHERE ${where} ORDER BY date DESC LIMIT ${DEFAULT_RESULT_CAP + 1}
-  `);
-  const capped = transactions.length > DEFAULT_RESULT_CAP;
+  // Exact name/ZIP pages are capped at 5,000 rows. Fetch the narrow display
+  // projection once when the match fits, then derive the page summaries in
+  // memory instead of rescanning the remote access file for each summary.
+  let localMatches: Contribution[] | null = null;
+  if (!options.includePre2020 && contributorView) {
+    const boundedMatches = await query<Contribution>(`
+      SELECT report_id, filer_id, filer_name, contribution_id, date, received_date, amount,
+        in_kind, contributor_type, contributor_name, contributor_name_first,
+        contributor_zip5, contributor_city, contributor_state, contributor_employer,
+        contributor_occupation, via_conduit_filer
+      FROM ${tableSql} WHERE ${matchWhere} LIMIT ${DEFAULT_RESULT_CAP + 1}
+    `);
+    if (boundedMatches.length <= DEFAULT_RESULT_CAP) {
+      localMatches = boundedMatches.sort((a, b) => Number(b.date) - Number(a.date));
+    }
+  }
+
+  if (localMatches) {
+    const included = options.includeConduits
+      ? localMatches
+      : localMatches.filter(row => !row.via_conduit_filer);
+    const totals = included.map(row => Number(row.amount || 0));
+    const dates = included.map(row => Number(row.date || 0)).filter(Boolean);
+    stats = [{
+      total: totals.reduce((sum, amount) => sum + amount, 0),
+      gifts: included.length,
+      first_date: dates.length ? Math.min(...dates) : null,
+      last_date: dates.length ? Math.max(...dates) : null,
+    }];
+    excludedConduit = [{ gifts: localMatches.filter(row => row.via_conduit_filer).length }];
+
+    const filerIds = Array.from(new Set(included.map(row => row.filer_id).filter(Boolean)));
+    const filerRows = filerIds.length
+      ? await query<{ id: string; party?: string }>(`SELECT id, party FROM filers WHERE id IN (${sqlStringList(filerIds)})`)
+      : [];
+    const parties = new Map(filerRows.map(row => [row.id, row.party || null]));
+    const recipientMap = new Map<string, ContributorRecipientSummary>();
+    for (const row of included) {
+      const current = recipientMap.get(row.filer_id) || {
+        filer_id: row.filer_id,
+        filer_name: row.filer_name || row.filer_id,
+        party: parties.get(row.filer_id) || null,
+        gifts: 0,
+        total: 0,
+        first_date: Number(row.date),
+        last_date: Number(row.date),
+      };
+      current.gifts += 1;
+      current.total += Number(row.amount || 0);
+      current.first_date = Math.min(current.first_date, Number(row.date));
+      current.last_date = Math.max(current.last_date, Number(row.date));
+      recipientMap.set(row.filer_id, current);
+    }
+    recipients = Array.from(recipientMap.values()).sort((a, b) => b.total - a.total);
+
+    const yearlyMap = new Map<string, number>();
+    const variantsMap = new Map<string, { employer: string; occupation: string; count: number }>();
+    for (const row of included) {
+      const year = String(row.date).slice(0, 4);
+      yearlyMap.set(year, (yearlyMap.get(year) || 0) + Number(row.amount || 0));
+      const employer = row.contributor_employer?.trim() || 'Not reported';
+      const occupation = row.contributor_occupation?.trim() || 'Not reported';
+      const key = `${employer}\u0000${occupation}`;
+      const variant = variantsMap.get(key) || { employer, occupation, count: 0 };
+      variant.count += 1;
+      variantsMap.set(key, variant);
+    }
+    yearly = Array.from(yearlyMap, ([year, total]) => ({ year, total })).sort((a, b) => a.year.localeCompare(b.year));
+    variants = Array.from(variantsMap.values()).sort((a, b) => b.count - a.count).slice(0, 50);
+    transactions = included;
+    capped = false;
+  } else {
+    const statsRows = await query<{ total: number; gifts: number; first_date: number; last_date: number }>(`
+      SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS gifts, MIN(date) AS first_date, MAX(date) AS last_date
+      FROM ${tableSql} WHERE ${where}
+    `);
+    stats = statsRows;
+    excludedConduit = await query<{ gifts: number }>(`
+      SELECT COUNT(*) AS gifts FROM ${tableSql} WHERE ${matchWhere} AND via_conduit_filer = true
+    `).catch(() => [{ gifts: 0 }]);
+    recipients = await query<ContributorRecipientSummary>(`
+      SELECT c.filer_id, MAX(c.filer_name) AS filer_name, MAX(f.party) AS party,
+        COUNT(*) AS gifts, SUM(c.amount) AS total, MIN(c.date) AS first_date, MAX(c.date) AS last_date
+      FROM ${tableSql} c LEFT JOIN filers f ON c.filer_id = f.id
+      WHERE ${where}
+      GROUP BY c.filer_id ORDER BY total DESC
+    `);
+    yearly = await query<{ year: string; total: number }>(`
+      SELECT SUBSTR(CAST(date AS VARCHAR), 1, 4) AS year, SUM(amount) AS total
+      FROM ${tableSql} WHERE ${where} GROUP BY year ORDER BY year
+    `);
+    variants = await query<{ employer: string; occupation: string; count: number }>(`
+      SELECT COALESCE(NULLIF(TRIM(contributor_employer), ''), 'Not reported') AS employer,
+        COALESCE(NULLIF(TRIM(contributor_occupation), ''), 'Not reported') AS occupation,
+        COUNT(*) AS count FROM ${tableSql} WHERE ${where}
+      GROUP BY employer, occupation ORDER BY count DESC LIMIT 50
+    `);
+    transactions = await query<Contribution>(`
+      SELECT * FROM ${tableSql} WHERE ${where} ORDER BY date DESC LIMIT ${DEFAULT_RESULT_CAP + 1}
+    `);
+    capped = transactions.length > DEFAULT_RESULT_CAP;
+  }
   await ensureParquetView('identity_links', 'identity_links.parquet');
   const payees = await query<{ target_name: string; target_city?: string; target_state?: string }>(`
     SELECT DISTINCT target_name, target_city, target_state FROM identity_links
@@ -1509,18 +1626,21 @@ export async function searchContributionsFull(
   await initDuckDB();
 
   const conditions: string[] = [];
-  const useContributorAccessFile = availableParquetFiles.has('contributions_by_contributor.parquet') && Boolean(filters.query || filters.zipCode);
-  const tableName = useContributorAccessFile ? 'contributions_by_contributor' : 'contributions';
+  const normalizedQuery = filters.query ? normalizeDisplayName(filters.query) : '';
+  const contributorView = normalizedQuery ? await contributorSearchView(normalizedQuery) : null;
+  const useContributorAccessFile = Boolean(contributorView);
+  const tableName = contributorView || 'contributions';
 
   if (filters.query) {
-    const indexed = await contributorIndexRows(filters.query, filters.zipCode);
-    const sourceNames = indexSourceNames(indexed);
-    const nameKeys = Array.from(new Set([normalizeDisplayName(filters.query), ...sourceNames.map(normalizeDisplayName)].filter(Boolean)));
-    conditions.push(useContributorAccessFile && nameKeys.length
-      ? `contributor_name_key IN (${sqlStringList(nameKeys)})`
-      : sourceNames.length
+    if (useContributorAccessFile && normalizedQuery) {
+      conditions.push(`contributor_name_key = '${escapeSql(normalizedQuery)}'`);
+    } else {
+      const indexed = await contributorIndexRows(filters.query, filters.zipCode);
+      const sourceNames = indexSourceNames(indexed);
+      conditions.push(sourceNames.length
         ? `contributor_name IN (${sqlStringList(sourceNames)})`
         : `contains(lower(contributor_name), lower('${escapeSql(filters.query)}'))`);
+    }
   }
   if (filters.dateFrom) {
     conditions.push(`date >= ${dateToInt(filters.dateFrom)}`);

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import TopDonorsChart from './TopDonorsChart';
 import ReportTimeline from './ReportTimeline';
 import DataTable, { exportToCSV, type SortState, type Column } from './DataTable';
@@ -63,6 +63,9 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   const [contribLoading, setContribLoading] = useState(false);
   const [expendLoading, setExpendLoading] = useState(false);
   const [ledgerLoading, setLedgerLoading] = useState(false);
+  const [transactionsLoaded, setTransactionsLoaded] = useState(false);
+  const [relatedRecordsLoaded, setRelatedRecordsLoaded] = useState(false);
+  const [reportHistoryLoaded, setReportHistoryLoaded] = useState(false);
 
   // Stats from itemized data
   const [totalContributions, setTotalContributions] = useState(0);
@@ -80,6 +83,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   const [customDateTo, setCustomDateTo] = useState('');
   const [filterLoading, setFilterLoading] = useState(false);
   const [filtersApplied, setFiltersApplied] = useState(false);
+  const readyMarked = useRef(false);
 
   const [activeTransactionTab, setActiveTransactionTab] = useState<TransactionTab>('contributions');
   const [contributionSortState, setContributionSortState] = useState<SortState | null>(null);
@@ -114,20 +118,14 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
     async function loadFiler() {
       setLoading(true);
       try {
-        const [profileData, report, tag, filerLoans, links] = await Promise.all([
+        const [profileData, tag] = await Promise.all([
           getFilerById(filerId),
-          getLatestReport(filerId),
           getPartyTag(filerId),
-          getLoansForFiler(filerId),
-          getCandidateLinksForFiler(filerId),
         ]);
         if (profileData) {
           setFiler(profileData.filer);
         }
-        setLatestReport(report);
         setPartyTag(tag);
-        setLoans(filerLoans);
-        setCandidateLinks(links);
       } catch (error) {
         console.error('Error loading filer:', error);
       } finally {
@@ -137,11 +135,63 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
     loadFiler();
   }, [filerId]);
 
+  const loadReportHistory = useCallback(async () => {
+    try {
+      const [report, timeline] = await Promise.all([
+        getLatestReport(filerId),
+        getReportTimeline(filerId),
+      ]);
+      setLatestReport(report);
+      setReportTimeline(timeline);
+      setReportHistoryLoaded(true);
+    } catch (error) {
+      console.error('Error loading report history:', error);
+    }
+  }, [filerId]);
+
   // Get the display party (official or user-tagged)
   const displayParty = filer?.party || partyTag?.party;
   const isUserTagged = !filer?.party && !!partyTag;
 
-  // Function to apply filters and load all filtered data
+  const loadTransactions = useCallback(async () => {
+    if (!filer) return;
+    setFilterLoading(true);
+    try {
+      const { from, to } = getDateRange();
+      const [contribResult, expendResult, ledgerResult] = await Promise.all([
+        getContributionsForFilerFull(filerId, contributionSortState as SortParams | undefined, from, to),
+        getExpendituresForFilerFull(filerId, expenditureSortState as SortParams | undefined, from, to),
+        getLedgerForFilerFull(filerId, ledgerSortState as SortParams | undefined, from, to),
+      ]);
+      setContributions(contribResult.data);
+      setContributionsTotal(contribResult.totalCount);
+      setExpenditures(expendResult.data);
+      setExpendituresTotal(expendResult.totalCount);
+      setLedger(ledgerResult.data);
+      setLedgerTotal(ledgerResult.totalCount);
+      setTransactionsLoaded(true);
+    } catch (error) {
+      console.error('Error loading itemized transactions:', error);
+    } finally {
+      setFilterLoading(false);
+    }
+  }, [filer, filerId, getDateRange, contributionSortState, expenditureSortState, ledgerSortState]);
+
+  const loadRelatedRecords = useCallback(async () => {
+    try {
+      const [filerLoans, links] = await Promise.all([
+        getLoansForFiler(filerId),
+        getCandidateLinksForFiler(filerId),
+      ]);
+      setLoans(filerLoans);
+      setCandidateLinks(links);
+      setRelatedRecordsLoaded(true);
+    } catch (error) {
+      console.error('Error loading related records:', error);
+    }
+  }, [filerId]);
+
+  // Load profile summaries first; itemized transaction files are loaded on demand.
   const applyFilters = useCallback(async () => {
     if (!filer) return;
 
@@ -150,28 +200,9 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
     try {
       const { from, to } = getDateRange();
 
-      const [stats, donors, timeline, contribResult, expendResult, ledgerResult] = await Promise.all([
+      const [stats, donors] = await Promise.all([
         getFilerStatsFiltered(filerId, from, to),
-        getTopDonorsFiltered(filerId, 10, from, to),
-        getReportTimeline(filerId, from, to),
-        getContributionsForFilerFull(
-          filerId,
-          contributionSortState as SortParams | undefined,
-          from,
-          to
-        ),
-        getExpendituresForFilerFull(
-          filerId,
-          expenditureSortState as SortParams | undefined,
-          from,
-          to
-        ),
-        getLedgerForFilerFull(
-          filerId,
-          ledgerSortState as SortParams | undefined,
-          from,
-          to
-        ),
+        getTopDonorsFiltered(filerId, 10, from, to, Boolean(filer.is_conduit)),
       ]);
 
       setTotalContributions(stats.totalContributions);
@@ -180,20 +211,14 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
       setExpenditureCount(stats.expenditureCount);
       setDataDateRange(stats.dateRange);
       setTopDonors(donors);
-      setReportTimeline(timeline);
-      setContributions(contribResult.data);
-      setContributionsTotal(contribResult.totalCount);
-      setExpenditures(expendResult.data);
-      setExpendituresTotal(expendResult.totalCount);
-      setLedger(ledgerResult.data);
-      setLedgerTotal(ledgerResult.totalCount);
       setFiltersApplied(true);
+      if (transactionsLoaded) await loadTransactions();
     } catch (error) {
       console.error('Error applying filters:', error);
     } finally {
       setFilterLoading(false);
     }
-  }, [filer, filerId, getDateRange, contributionSortState, expenditureSortState, ledgerSortState]);
+  }, [filer, filerId, getDateRange, transactionsLoaded, loadTransactions]);
 
   // Load initial data when filer is loaded (with default "all" filter)
   useEffect(() => {
@@ -202,9 +227,17 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
     }
   }, [filer, filtersApplied, applyFilters]);
 
+  useEffect(() => {
+    if (!readyMarked.current && filer && filtersApplied) {
+      performance.mark('armadollar:ready');
+      console.info('armadollar:ready');
+      readyMarked.current = true;
+    }
+  }, [filer, filtersApplied]);
+
   // Re-query active profile tables when their sort changes
   useEffect(() => {
-    if (!filer || !filtersApplied) return;
+    if (!filer || !filtersApplied || !transactionsLoaded) return;
 
     async function reloadContributions() {
       setContribLoading(true);
@@ -228,7 +261,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   }, [contributionSortState]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!filer || !filtersApplied) return;
+    if (!filer || !filtersApplied || !transactionsLoaded) return;
 
     async function reloadExpenditures() {
       setExpendLoading(true);
@@ -252,7 +285,7 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
   }, [expenditureSortState]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!filer || !filtersApplied) return;
+    if (!filer || !filtersApplied || !transactionsLoaded) return;
 
     async function reloadLedger() {
       setLedgerLoading(true);
@@ -435,6 +468,13 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
             </div>
           </div>
 
+          {!reportHistoryLoaded && (
+            <div className="mt-6 border-t border-slate-200 pt-6">
+              <p className="text-sm text-slate-600">Report history and the latest filing are available on demand.</p>
+              <button type="button" onClick={() => void loadReportHistory()} className="mt-3 rounded-lg bg-slate-100 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-200">Load report history</button>
+            </div>
+          )}
+
           {/* Latest Report Summary */}
           {latestReport && (
             <div className="mt-6 pt-6 border-t border-slate-200">
@@ -558,14 +598,20 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
           </section>
         )}
 
-        {loans.length > 0 && (
+        {!relatedRecordsLoaded ? (
+          <section className="rounded-xl border border-slate-200 bg-white p-6">
+            <h2 className="text-lg font-semibold text-slate-900">Related records</h2>
+            <p className="mt-2 text-sm text-slate-600">Loans and spending by other filers are loaded on demand.</p>
+            <button onClick={loadRelatedRecords} className="mt-4 rounded-lg bg-texas-blue px-4 py-2 text-sm font-medium text-white hover:bg-blue-900">Load related records</button>
+          </section>
+        ) : loans.length > 0 && (
           <section className="rounded-xl border border-slate-200 bg-white p-6">
             <h2 className="text-lg font-semibold text-slate-900">Loans</h2>
             <div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Lender</th><th className="px-3 py-2">Date</th><th className="px-3 py-2 text-right">Amount</th><th className="px-3 py-2">Terms</th></tr></thead><tbody>{loans.map(loan => <tr key={loan.loan_id} className="border-b border-slate-100"><td className="px-3 py-2">{loan.lender_name || 'Unknown'} {loan.is_candidate_loan && <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">Candidate self-loan</span>}</td><td className="px-3 py-2">{formatDateInt(loan.date)}</td><td className="px-3 py-2 text-right font-medium">{formatCurrency(loan.amount)}</td><td className="px-3 py-2 text-slate-600">{loan.interest_rate != null ? `${loan.interest_rate}% interest` : 'Interest not reported'}{loan.maturity_date ? ` · matures ${formatDateInt(loan.maturity_date)}` : ''}</td></tr>)}</tbody></table></div>
           </section>
         )}
 
-        {candidateLinks.length > 0 && (
+        {relatedRecordsLoaded && candidateLinks.length > 0 && (
           <section className="rounded-xl border border-slate-200 bg-white p-6">
             <h2 className="text-lg font-semibold text-slate-900">Spending by others for/against this candidate</h2>
             <div className="mt-4 overflow-x-auto"><table className="min-w-full text-left text-sm"><thead className="border-b border-slate-200 text-xs uppercase text-slate-500"><tr><th className="px-3 py-2">Spender</th><th className="px-3 py-2">Date</th><th className="px-3 py-2 text-right">Amount</th><th className="px-3 py-2">Description</th></tr></thead><tbody>{candidateLinks.map((link, index) => <tr key={`${link.filer_id}-${link.date}-${link.amount}-${index}`} className="border-b border-slate-100"><td className="px-3 py-2"><a className="text-texas-blue hover:text-blue-700" href={`/candidate?id=${link.filer_id}`}>{link.spender_name || link.filer_id}</a></td><td className="px-3 py-2">{formatDateInt(link.date)}</td><td className="px-3 py-2 text-right font-medium">{formatCurrency(link.amount)}</td><td className="px-3 py-2 text-slate-600">{link.description || '—'}</td></tr>)}</tbody></table></div>
@@ -575,7 +621,9 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
         {/* Charts Row */}
         <div className="grid md:grid-cols-2 gap-6">
           <TopDonorsChart donors={topDonors} />
-          <ReportTimeline data={reportTimeline} title="Financial History (from reports)" />
+          {reportHistoryLoaded ? <ReportTimeline data={reportTimeline} title="Financial History (from reports)" /> : (
+            <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-600">Load report history above to see filed-period totals and cash on hand.</div>
+          )}
         </div>
 
         {/* Transaction Tables */}
@@ -606,18 +654,25 @@ export default function CandidateProfile({ filerId }: CandidateProfileProps) {
               ))}
             </div>
           </div>
-          <DataTable
-            columns={activeColumns}
-            data={activeRows as any[]}
-            loading={activeLoading}
-            sortState={activeSortState}
-            onSort={handleSort}
-            onExportCSV={handleExportCSV}
-            rowKey={(row: any) => row.transaction_type ? `${row.transaction_type}-${row.id}` : row.contribution_id || row.expenditure_id || row.id || `${row.date}-${row.amount}-${row.name}`}
-            totalCount={activeTotal}
-            emptyMessage={activeEmptyMessage}
-            renderDetails={activeTransactionTab === 'expenditures' ? (row: Expenditure) => <ExpenditureDetails expenditureId={row.expenditure_id} /> : undefined}
-          />
+          {!transactionsLoaded ? (
+            <div className="p-8 text-center">
+              <p className="text-sm text-slate-600">Itemized transaction files are loaded only when you need them.</p>
+              <button type="button" onClick={() => void loadTransactions()} disabled={filterLoading} className="mt-3 rounded-lg bg-texas-blue px-4 py-2 text-sm font-medium text-white hover:bg-blue-900 disabled:opacity-50">
+                {filterLoading ? 'Loading transactions…' : 'Load itemized transactions'}
+              </button>
+            </div>
+          ) : <DataTable
+              columns={activeColumns}
+              data={activeRows as any[]}
+              loading={activeLoading}
+              sortState={activeSortState}
+              onSort={handleSort}
+              onExportCSV={handleExportCSV}
+              rowKey={(row: any) => row.transaction_type ? `${row.transaction_type}-${row.id}` : row.contribution_id || row.expenditure_id || row.id || `${row.date}-${row.amount}-${row.name}`}
+              totalCount={activeTotal}
+              emptyMessage={activeEmptyMessage}
+              renderDetails={activeTransactionTab === 'expenditures' ? (row: Expenditure) => <ExpenditureDetails expenditureId={row.expenditure_id} /> : undefined}
+            />}
         </div>
       </div>
     </DatabaseLoader>

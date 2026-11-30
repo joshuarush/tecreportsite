@@ -44,6 +44,11 @@ EXPECTED_COLUMNS = {
         "filer_street_addr2", "filer_city", "filer_state", "filer_country",
         "filer_postal_code", "filer_zip5", "filer_region",
     ],
+    "reports_by_filer.parquet": [
+        "filer_id", "report_id", "form_type", "period_start", "period_end",
+        "filed_date", "received_date", "total_contributions", "total_expenditures",
+        "loan_balance", "cash_on_hand",
+    ],
     "contributions_2020.parquet": [
         "report_id", "form_type", "schedule", "schedule_type", "filer_id", "filer_name",
         "contribution_id", "date", "received_date", "amount", "description",

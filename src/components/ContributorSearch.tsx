@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import FacetedFilters, { type FilterValues } from './FacetedFilters';
 import DataTable, { exportToCSV, type SortState, type Column } from './DataTable';
 import DatabaseLoader from './DatabaseLoader';
@@ -83,7 +83,9 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [initialized, setInitialized] = useState(false);
+  const [hasSearched, setHasSearched] = useState(false);
   const [sortState, setSortState] = useState<SortState | null>(null);
+  const readyMarked = useRef(false);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -122,6 +124,7 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
       setError(message);
     } finally {
       setLoading(false);
+      setHasSearched(true);
     }
   }, [query, filters, sortState]);
 
@@ -131,6 +134,14 @@ export default function ContributorSearch({ initialQuery = '' }: ContributorSear
       performSearch();
     }
   }, [initialized, filters, sortState]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!readyMarked.current && initialized && query.trim() && hasSearched && !loading) {
+      performance.mark('armadollar:ready');
+      console.info('armadollar:ready');
+      readyMarked.current = true;
+    }
+  }, [initialized, query, hasSearched, loading, results]);
 
   const handleFilterChange = (newFilters: FilterValues) => {
     setFilters(newFilters);

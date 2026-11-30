@@ -43,6 +43,7 @@ BUILD_SQL = next(
 TABLES = {
     "filers": ("filers.parquet", None, False),
     "reports": ("reports.parquet", "received_date", False),
+    "reports_by_filer": ("reports_by_filer.parquet", "received_date", False),
     "contributions": ("contributions_2020.parquet", "received_date", False),
     "expenditures": ("expenditures.parquet", "received_date", False),
     "loans": ("loans.parquet", "date", False),
@@ -354,6 +355,7 @@ def build_manifest(stats: dict, source_meta: dict) -> dict:
         "stats": {
             "filers": stats["filers"]["rows"],
             "reports": stats["reports"]["rows"],
+            "reports_by_filer": stats["reports_by_filer"]["rows"],
             "contributions": stats["contributions"]["rows"],
             "expenditures": stats["expenditures"]["rows"],
             "loans": stats["loans"]["rows"],

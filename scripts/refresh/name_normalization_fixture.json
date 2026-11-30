@@ -1,5 +1,7 @@
 [
   { "input": " Jane Q. Public ", "key": "JANE Q PUBLIC" },
   { "input": "William M. Public", "key": "WILLIAM M PUBLIC" },
-  { "input": "O'Connor, Ana", "key": "O CONNOR ANA" }
+  { "input": "O'Connor, Ana", "key": "O CONNOR ANA" },
+  { "input": "Élodie Núñez", "key": "ELODIE NUNEZ" },
+  { "input": "  José--Q.  O'Connor ", "key": "JOSE Q O CONNOR" }
 ]
