@@ -379,6 +379,10 @@ def upload(rclone_bin: str, data_dir: Path, manifest_path: Path) -> None:
     flags = ["--s3-no-check-bucket", "--retries", "3"]
     for table, (fname, _, _) in TABLES.items():
         run([rclone_bin, "copyto", str(data_dir / fname), f"{remote}/{fname}", *flags])
+    # Per-legislator rollups (small JSON for the BetterLege extension). sync removes files for filers that dropped out.
+    rollups = data_dir / "rollups" / "legislators"
+    if rollups.is_dir():
+        run([rclone_bin, "sync", str(rollups), f"{remote}/legislators", *flags])
     # Manifest goes last so readers never see a manifest describing
     # parquet files that haven't landed yet.
     run([rclone_bin, "copyto", str(manifest_path), f"{remote}/manifest.json", *flags])
@@ -472,6 +476,18 @@ def main() -> None:
         for s in stats.values():
             shutil.copy2(new_data / s["file"], final_data / s["file"])
         shutil.copy2(manifest_path, final_data / "manifest.json")
+
+        # Per-legislator rollups from the promoted parquets. A failure here is logged, not fatal: the site
+        # doesn't depend on them, and consumers keep the previous rollups until the next good run.
+        try:
+            log("building legislator rollups...")
+            rollups = subprocess.run([sys.executable, str(SCRIPT_DIR / "legislator_rollups.py"), "--data", str(final_data),
+                                      "--out", str(final_data / "rollups"), "--duckdb", duckdb_bin],
+                                     capture_output=True, text=True, check=True)
+            log(f"  rollups: {rollups.stdout.strip()}")
+        except subprocess.CalledProcessError as exc:
+            log(f"WARNING: legislator rollups failed: {(exc.stderr or exc.stdout or '').strip()[:500]}")
+            shutil.rmtree(final_data / "rollups", ignore_errors=True)
 
         if args.skip_upload:
             log("skipping upload (--skip-upload)")

@@ -340,3 +340,20 @@ The browser benchmark records actual range requests and result-readiness times
 for the scenarios in its output JSON. The local DuckDB CLI and browser use
 literal name/ZIP predicates on the sorted access copy so DuckDB can prune row
 groups without a separate search-file layout.
+
+## Legislator rollups (`legislators/`)
+
+After the parquets are promoted, `scripts/refresh/legislator_rollups.py` writes small per-legislator JSON files
+that the BetterLege browser extension shows on Texas Legislature member pages (it can't load the full parquet set).
+They're uploaded with `rclone sync` to `legislators/` before the manifest. A failure is logged and skipped; it never
+blocks the site's refresh.
+
+- `legislators/index.json`: `seats["H-54"]` lists the filers tied to that seat (TEC `office_held`/`district_held`,
+  or `office_sought`/`district_sought` when no seat is held: the Speaker's account, candidates, members-elect),
+  each with `current` (TEC status) and `last_report`. Only filers with a report in the last three years are kept.
+- `legislators/<filer_id>.json`: `latest` report totals, the report `timeline` since 2019 (deduped like the site's
+  report timeline), and `windows` with itemized totals and the top 15 donors for the latest report, each year,
+  each two-year cycle (2021+), and all data. Donor grouping uses the same normalized key as
+  `filer_top_contributors`, so totals agree with the site.
+
+Run it alone: `python3 scripts/refresh/legislator_rollups.py --data data --out data/rollups`.
