@@ -250,6 +250,12 @@ TEC_BIN_DIR="$PWD/tmp/d1/duckdb-bin" python3 scripts/refresh/test_schema_contrac
 
 The completed local build is in `data/`. It is gitignored, as are the downloaded archive and DuckDB scratch files under `tmp/`.
 
+Every DuckDB call in `tec_refresh.py` (build, stats and validation queries) goes through `duck_settings()`, so `TEC_DUCKDB_MEMORY`, `TEC_DUCKDB_THREADS` and a shared `duckdb_tmp/` spill directory apply to all of them. Without that, the ad-hoc validation queries default to 80% of RAM. On the NAS the full-row duplicate check alone swapped about 4 GB.
+
+## NAS scheduler
+
+Production runs once daily at 06:45 CT from the QNAP NAS (`/share/CACHEDEV1_DATA/armadollar-refresh/`). TEC publishes around 05:35 CT. `scripts/refresh/nas/` holds the deployed cron wrapper (`run_refresh.sh`) and the DuckDB loader shim (`duckdb-shim.sh`, installed as `bin/duckdb`). Both call Entware's python and glibc loader from `/share/CACHEDEV1_DATA/.qpkg/Entware` directly rather than via `/opt`, because QNAP disables Entware briefly every morning and the `/opt` symlink disappears until a watchdog restores it. With 8 GB of RAM, the wrapper caps DuckDB at 3 GB, so the full v2 build takes about 21 minutes and peaks at about 3.4 GB RSS.
+
 ## Browser delivery and search indexes
 
 The browser registers published Parquet files with DuckDB-WASM's HTTP file

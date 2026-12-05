@@ -207,7 +207,7 @@ def table_stats(duckdb_bin: str, data_dir: Path) -> dict:
             select += f", MAX({date_col}) AS max_date"
         select += f" FROM read_parquet('{path}')"
         out = subprocess.run(
-            [duckdb_bin, "-json", "-c", select],
+            [duckdb_bin, "-json", "-c", duck_settings(data_dir) + select],
             check=True, capture_output=True, text=True,
         ).stdout
         row = json.loads(out)[0]
@@ -229,9 +229,22 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def duck_settings(cwd: Path) -> str:
+    """Memory caps for every ad-hoc duckdb call. Without these DuckDB defaults to
+    80% of RAM and spills into cwd; on the NAS the validation queries (full-row
+    GROUP BY ALL duplicate check) swapped ~4 GB and starved LegeClipper."""
+    memory = os.environ.get("TEC_DUCKDB_MEMORY", "4GB")
+    threads = os.environ.get("TEC_DUCKDB_THREADS", "4")
+    tmp = Path(cwd).parent / "duckdb_tmp" if Path(cwd).name == "data" else Path(cwd) / "duckdb_tmp"
+    return (
+        f"SET memory_limit='{memory}'; SET threads={threads}; "
+        f"SET preserve_insertion_order=false; SET temp_directory='{tmp}'; "
+    )
+
+
 def duck_json(duckdb_bin: str, sql: str, cwd: Path) -> dict:
     out = subprocess.run(
-        [duckdb_bin, "-json", "-c", sql],
+        [duckdb_bin, "-json", "-c", duck_settings(cwd) + sql],
         check=True, capture_output=True, text=True, cwd=cwd,
     ).stdout
     rows = json.loads(out)
