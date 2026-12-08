@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "astro dev",
     "test": "bun test",
-    "build": "astro check && astro build",
+    "build": "astro check && astro build && node scripts/copy-leaderboard.mjs",
     "preview": "astro preview"
   },
   "dependencies": {
